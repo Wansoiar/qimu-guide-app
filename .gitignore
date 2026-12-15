@@ -12,3 +12,7 @@
 .cxx
 local.properties
 .env
+/release-keystore.jks
+/release-keystore.properties
+/*.apk
+/*.apk.idsig
