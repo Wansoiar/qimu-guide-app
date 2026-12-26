@@ -45,6 +45,8 @@ import com.qimu.guide.service.SubtitleTranscript;
 import java.io.File;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
 
 /**
  * 智能导览对话页。
@@ -59,7 +61,8 @@ public class DialogueFragment extends Fragment {
     // A captured failure took 13.154s: the old deadline discarded frames 27–38.
     // Allow larger photos on the same slow link, while keeping capture/cleanup bounded.
     private static final long VISION_CAPTURE_TIMEOUT_MS = 30_000L;
-    private static final long HARDWARE_RELEASE_DELAY_MS = 300L;
+    private static final ExecutorService JPEG_CHECK = Executors.newSingleThreadExecutor(
+            runnable -> new Thread(runnable, "photo-jpeg-check"));
 
     private final Handler mainHandler = new Handler(Looper.getMainLooper());
     private final List<DialogueMessage> messages = new ArrayList<>();
@@ -100,7 +103,6 @@ public class DialogueFragment extends Fragment {
     private boolean visionBusy;
     private boolean visionImageAccepted;
     private boolean visionHardwareStageActive;
-    private boolean resumeAfterVisionFailure;
     private String visionCommandId;
     private CRPBleConnection visionConnection;
     private Runnable visionTimeout;
@@ -136,7 +138,9 @@ public class DialogueFragment extends Fragment {
                     postUi(() -> {
                         if (inProgress) {
                             visionBusy = true;
-                        } else if (visionConnection == null) {
+                        } else if (visionHardwareStageActive) {
+                            cancelVisionCapture(false);
+                        } else {
                             visionBusy = false;
                         }
                         renderState(guideManager.getState(), inProgress
@@ -335,10 +339,14 @@ public class DialogueFragment extends Fragment {
             dialogueButton.setEnabled(true);
         }
 
-        boolean effectiveVisionBusy = visionBusy || guideManager.isVisionOperationInProgress();
-        if (effectiveVisionBusy) {
-            dialogueButton.setText(R.string.dialogue_action_vision_busy);
-            dialogueButton.setEnabled(false);
+        boolean switching = guideManager.isPhotoAudioSwitching();
+        boolean effectiveVisionBusy = visionBusy || guideManager.isVisionOperationInProgress() || switching;
+        if (switching) {
+            rtcStatusText.setText(guideManager.getStateMessage());
+            // 允许用户取消自动恢复。识图期间不能主动提前开麦。
+            boolean autoResume = guideManager.isListeningDesired();
+            dialogueButton.setText(autoResume ? "保持暂停" : "收音已暂停");
+            dialogueButton.setEnabled(autoResume);
         }
 
         boolean photoAvailable = !effectiveVisionBusy
@@ -347,8 +355,8 @@ public class DialogueFragment extends Fragment {
                 || state == RealtimeGuideManager.State.PAUSED
                 || state == RealtimeGuideManager.State.LISTENING);
         photoButton.setEnabled(photoAvailable);
-        photoButton.setText(effectiveVisionBusy
-                ? R.string.dialogue_action_photo_busy : R.string.photo_hint);
+        photoButton.setText(!effectiveVisionBusy ? R.string.photo_hint : visionHardwareStageActive
+                ? R.string.dialogue_action_photo_busy : R.string.dialogue_action_vision_busy);
     }
 
     /** App 主动拍照：抢占眼镜硬件任务，图片返回后交给 RTC Agent 讲解（与模型 take_photo 同一链路）。 */
@@ -382,10 +390,8 @@ public class DialogueFragment extends Fragment {
         visionImageAccepted = false;
         visionHardwareStageActive = true;
         visionCommandId = commandId;
-        resumeAfterVisionFailure = state == RealtimeGuideManager.State.LISTENING;
         int operation = ++visionGeneration;
         visionConnection = connection;
-        if (resumeAfterVisionFailure) guideManager.pauseGuidance();
         // 拍照发起即落一条状态气泡，作为对话时间轴锚点，确保后续 AI 识图讲解
         // （走 RTC 字幕通道）不会抢在“拍照—照片—讲解”之前。
         // 照片/状态消息在统一投影中自然形成边界，后续字幕不能合并到照片上方。
@@ -395,8 +401,10 @@ public class DialogueFragment extends Fragment {
                 System.currentTimeMillis()));
         renderState(guideManager.getState(), "正在准备眼镜拍照…");
 
-        long delay = resumeAfterVisionFailure ? HARDWARE_RELEASE_DELAY_MS : 0L;
-        mainHandler.postDelayed(() -> beginVisionCapture(operation, connection), delay);
+        Log.i(TAG, "vision request: operation=" + operation);
+        guideManager.preparePhotoAudio(
+                () -> beginVisionCapture(operation, connection),
+                () -> failVisionCapture(operation, "暂时无法释放眼镜音频，请稍后重试", false));
         return true;
     }
 
@@ -423,6 +431,7 @@ public class DialogueFragment extends Fragment {
                 @Override
                 public void onDialogueImageChange(File imageFile) {
                     if (imageFile == null) return;
+                    Log.i(TAG, "vision image callback: operation=" + operation);
                     postUi(() -> onVisionImage(operation, imageFile));
                 }
 
@@ -447,18 +456,31 @@ public class DialogueFragment extends Fragment {
     private void onVisionImage(int operation, File imageFile) {
         if (!viewActive || !visionBusy || visionImageAccepted
                 || operation != visionGeneration) return;
-        if (!CapturedJpeg.hasCompleteEnvelope(imageFile)) {
-            Log.w(TAG, "vision image incomplete: operation=" + operation
-                    + ", bytes=" + imageFile.length());
+        // Release the BLE listener once, then restore SCO in parallel with JPEG
+        // validation. A stale worker must never upload into a later operation.
+        visionImageAccepted = true;
+        clearVisionHardwareListener();
+        guideManager.restorePhotoAudio();
+        Log.i(TAG, "vision image returned: operation=" + operation
+                + ", elapsedMs=" + (SystemClock.elapsedRealtime() - visionCaptureStartedAt));
+        JPEG_CHECK.execute(() -> {
+            boolean complete = CapturedJpeg.isComplete(imageFile);
+            mainHandler.post(() -> finishImageCheck(operation, imageFile, complete));
+        });
+    }
+
+    private void finishImageCheck(int operation, File imageFile, boolean complete) {
+        if (!viewActive || operation != visionGeneration || !visionBusy || !visionHardwareStageActive
+                || !guideManager.isVisionCaptureReserved(visionCommandId)) return;
+        if (!complete) {
+            Log.w(TAG, "vision image incomplete: operation=" + operation + ", bytes=" + imageFile.length());
             failVisionCapture(operation, "眼镜图片传输不完整，请重试", true);
             return;
         }
         Log.i(TAG, "vision image received: operation=" + operation
                 + ", elapsedMs=" + (SystemClock.elapsedRealtime() - visionCaptureStartedAt)
                 + ", bytes=" + imageFile.length());
-        visionImageAccepted = true;
         visionHardwareStageActive = false;
-        clearVisionHardwareListener();
 
         DialogueMessage photo = new DialogueMessage(
                 DialogueMessage.Type.PHOTO, "眼镜拍照", System.currentTimeMillis());
@@ -469,7 +491,6 @@ public class DialogueFragment extends Fragment {
                 "照片已收到，正在交给 AI 导览员讲解",
                 System.currentTimeMillis()));
 
-        boolean wasListening = resumeAfterVisionFailure;
         String commandId = visionCommandId;
         guideManager.injectVisionImage(imageFile, commandId,
                 (success, message) -> {
@@ -477,7 +498,6 @@ public class DialogueFragment extends Fragment {
                     visionBusy = false;
                     visionImageAccepted = false;
                     visionHardwareStageActive = false;
-                    resumeAfterVisionFailure = false;
                     visionCommandId = null;
                     renderState(guideManager.getState(), guideManager.getStateMessage());
                     if (!success) {
@@ -486,32 +506,22 @@ public class DialogueFragment extends Fragment {
                                 message,
                                 System.currentTimeMillis()));
                     }
-                    // FC 链路：func 回填后火山在同一会话继续讲解，拍照时为释放眼镜硬件
-                    // 通道短暂 pause 的收音在此自动恢复，无需用户手动点“继续对话”。
-                    if (wasListening && !guideManager.hasPendingVisionRequest()) {
-                        guideManager.startGuidance();
-                    }
                 });
     }
 
-    private void failVisionCapture(int operation, String message, boolean resumeIfNeeded) {
+    private void failVisionCapture(int operation, String message, boolean retryRemote) {
         if (operation != visionGeneration || !visionBusy || !visionHardwareStageActive) return;
-        boolean shouldResume = resumeIfNeeded && resumeAfterVisionFailure;
         String failedCommandId = visionCommandId;
         clearVisionHardwareListener();
         visionBusy = false;
         visionImageAccepted = false;
         visionHardwareStageActive = false;
-        resumeAfterVisionFailure = false;
         visionCommandId = null;
         guideManager.abandonVisionCapture(
-                failedCommandId, true, message);
+                failedCommandId, retryRemote, message);
         renderState(guideManager.getState(), guideManager.getStateMessage());
         appendMessageDirect(new DialogueMessage(
                 DialogueMessage.Type.AI_REPLY, message, System.currentTimeMillis()));
-        if (shouldResume && !guideManager.hasPendingVisionRequest()) {
-            guideManager.startGuidance();
-        }
     }
 
     private void clearVisionHardwareListener() {
@@ -541,7 +551,6 @@ public class DialogueFragment extends Fragment {
         visionBusy = false;
         visionImageAccepted = false;
         visionHardwareStageActive = false;
-        resumeAfterVisionFailure = false;
         visionCommandId = null;
         clearVisionHardwareListener();
         if (abandonManagerReservation && abandonHardwareStage) {

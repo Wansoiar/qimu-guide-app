@@ -4,6 +4,8 @@ import android.Manifest;
 import android.content.Context;
 import android.content.pm.PackageManager;
 import android.media.AudioFormat;
+import android.media.AudioDeviceInfo;
+import android.os.SystemClock;
 import android.media.AudioAttributes;
 import android.media.AudioFocusRequest;
 import android.media.AudioManager;
@@ -49,7 +51,8 @@ public final class ScoMicAudioSource {
 
     public interface Listener {
         void onStarted();
-        void onPcm(byte[] pcm);
+        /** 返回是否已有完整帧进入当前语音房的输入队列。 */
+        boolean onPcm(byte[] pcm);
         default void onAudioFocusInterrupted(String message) { }
         default void onAudioFocusRestored() { }
         void onError(int code, String message);
@@ -66,6 +69,10 @@ public final class ScoMicAudioSource {
     private AudioRecord record;
     private int savedMode;
     private boolean modeChanged;
+    // Each async route check belongs to this source, never to a new call or tour.
+    private int photoRouteTicket;
+    private boolean scoRequested;
+    private Runnable pendingPhotoMic;
     private boolean audioFocusHeld;
     private boolean focusInterrupted;
     private AudioFocusRequest audioFocusRequest;
@@ -95,6 +102,7 @@ public final class ScoMicAudioSource {
             // 到来后由上层按原有 desiredListening 意图恢复。
             stopRecordingOnly();
             current.onAudioFocusInterrupted("音频被暂时占用，结束后将自动恢复");
+            finishPlaybackOnly();
             return;
         }
         if (focusChange == AudioManager.AUDIOFOCUS_LOSS) {
@@ -151,8 +159,7 @@ public final class ScoMicAudioSource {
             }
         }
         audioManager.setMode(AudioManager.MODE_IN_COMMUNICATION);
-        audioManager.startBluetoothSco();
-        audioManager.setBluetoothScoOn(true);
+        if (!scoRequested || !audioManager.isBluetoothScoOn()) requestSco();
         raiseVoiceCallVolume();
         waitScoConnected(requestGeneration, newListener, 0L);
     }
@@ -180,7 +187,7 @@ public final class ScoMicAudioSource {
         if (audioManager.isBluetoothScoOn()) {
             Log.i(TAG, "SCO 已连接 → 开始采集");
             raiseVoiceCallVolume(); // SCO 建立后再补一次，避免建立前设置被系统重置
-            beginRecording(requestGeneration, listener);
+            beginRecording(requestGeneration, listener, 0, null);
             return;
         }
         if (waited >= SCO_WAIT_TIMEOUT_MS) {
@@ -194,7 +201,124 @@ public final class ScoMicAudioSource {
                 SCO_POLL_INTERVAL_MS);
     }
 
-    private void beginRecording(int requestGeneration, Listener listener) {
+    boolean isFocusInterrupted() {
+        synchronized (lock) { return focusInterrupted; }
+    }
+
+    boolean ownsSco() {
+        return audioManager != null && modeChanged && scoRequested;
+    }
+
+    private void requestSco() {
+        audioManager.startBluetoothSco();
+        scoRequested = true;
+        audioManager.setBluetoothScoOn(true);
+    }
+
+    private void releaseSco() {
+        if (!scoRequested) return;
+        audioManager.setBluetoothScoOn(false);
+        audioManager.stopBluetoothSco();
+        scoRequested = false;
+    }
+
+    /** Keep the current call mode, focus, volume and listener. Only the SCO link
+     * and AudioRecord contend with the glasses' BLE image transfer. */
+    void releaseForPhoto(Runnable ready, Runnable failed) {
+        int ticket = ++photoRouteTicket;
+        stopRecordingOnly();
+        Log.i(TAG, "photo mic stopped");
+        try {
+            releaseSco();
+        } catch (RuntimeException e) {
+            Log.w(TAG, "拍照时释放 SCO 失败", e);
+            failed.run();
+            return;
+        }
+        waitPhotoRoute(ticket, false, SystemClock.elapsedRealtime(), ready, failed);
+    }
+
+    void restoreAfterPhoto(boolean listen, Runnable openInput, Runnable ready, Runnable failed) {
+        int ticket = ++photoRouteTicket;
+        long started = SystemClock.elapsedRealtime();
+        if (isFocusInterrupted()) {
+            // 不能与正在占用音频的通话争抢 SCO，等焦点恢复后统一启动。
+            ready.run();
+            return;
+        }
+        try {
+            if (!scoRequested) requestSco();
+        } catch (RuntimeException e) {
+            Log.w(TAG, "拍照后请求 SCO 失败", e);
+            failed.run();
+            return;
+        }
+        waitPhotoRoute(ticket, true, started, () -> {
+            Listener listener = activeListener;
+            // A user pause or focus interruption while switching takes priority.
+            if (!listen || listener == null || isFocusInterrupted()) {
+                ready.run();
+                return;
+            }
+            // Open the RTC gate before starting the reader. Only signal readiness
+            // after the first SCO-routed buffer has passed through the listener.
+            openInput.run();
+            pendingPhotoMic = ready;
+            beginRecording(generation, listener, started, () -> {
+                if (ticket == photoRouteTicket && pendingPhotoMic == ready) {
+                    pendingPhotoMic = null;
+                    ready.run();
+                }
+            });
+            if (!running || ticket != photoRouteTicket) {
+                pendingPhotoMic = null;
+                failed.run();
+                return;
+            }
+            // Also covers a blocked AudioRecord.read(), or an incorrect input route.
+            main.postDelayed(() -> {
+                if (ticket != photoRouteTicket || pendingPhotoMic != ready) return;
+                pendingPhotoMic = null;
+                failed.run();
+            }, Math.max(1L, started + SCO_WAIT_TIMEOUT_MS - SystemClock.elapsedRealtime()));
+        }, failed);
+    }
+
+    private void waitPhotoRoute(int ticket, boolean enabled, long started,
+                                Runnable ready, Runnable failed) {
+        if (ticket != photoRouteTicket) return;
+        long elapsed = SystemClock.elapsedRealtime() - started;
+        boolean readyForPhoto;
+        try {
+            boolean scoOn = audioManager.isBluetoothScoOn();
+            boolean deviceSco = scoOn;
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                AudioDeviceInfo current = audioManager.getCommunicationDevice();
+                deviceSco = current != null && current.getType() == AudioDeviceInfo.TYPE_BLUETOOTH_SCO;
+            }
+            readyForPhoto = photoRouteReady(enabled, scoOn, deviceSco);
+        } catch (RuntimeException unavailable) {
+            failed.run();
+            return;
+        }
+        if (readyForPhoto) {
+            Log.i(TAG, "photo SCO " + (enabled ? "connected" : "released") + " elapsedMs=" + elapsed);
+            ready.run();
+        } else if (elapsed >= (enabled ? SCO_WAIT_TIMEOUT_MS : 1500L)) {
+            Log.w(TAG, "photo SCO switch timeout enabled=" + enabled);
+            failed.run();
+        } else {
+            main.postDelayed(() -> waitPhotoRoute(ticket, enabled, started, ready, failed), 35L);
+        }
+    }
+
+    static boolean photoRouteReady(boolean enable, boolean scoOn, boolean deviceSco) {
+        // 部分系统先更新请求标志再切换实际路由。两者都就绪才开麦，都释放才拍照。
+        return scoOn == enable && deviceSco == enable;
+    }
+
+    private void beginRecording(int requestGeneration, Listener listener,
+                                long photoResumeAt, Runnable firstPhotoPcm) {
         int minBuf = AudioRecord.getMinBufferSize(SAMPLE_RATE,
                 AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT);
         if (minBuf <= 0) minBuf = SAMPLE_RATE;
@@ -236,6 +360,9 @@ public final class ScoMicAudioSource {
         recordThread = new Thread(() -> {
             Process.setThreadPriority(Process.THREAD_PRIORITY_AUDIO);
             byte[] buf = new byte[frameBytes];
+            boolean verifyPhotoRoute = photoResumeAt != 0;
+            boolean awaitingSignal = verifyPhotoRoute;
+            boolean awaitingQueue = firstPhotoPcm != null;
             while (true) {
                 synchronized (lock) {
                     if (requestGeneration != generation || !running || record == null) break;
@@ -247,19 +374,45 @@ public final class ScoMicAudioSource {
                     if (requestGeneration != generation || !running) break;
                     current = listener;
                 }
+                if (verifyPhotoRoute) {
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+                        try {
+                            AudioDeviceInfo route = created.getRoutedDevice();
+                            if (route == null || route.getType() != AudioDeviceInfo.TYPE_BLUETOOTH_SCO) continue;
+                        } catch (IllegalStateException stopped) {
+                            break;
+                        }
+                    }
+                    verifyPhotoRoute = false;
+                    Log.i(TAG, "photo mic first PCM elapsedMs="
+                            + (SystemClock.elapsedRealtime() - photoResumeAt));
+                }
+                if (awaitingSignal) {
+                    for (int i = 0; i < n; i++) {
+                        if (buf[i] != 0) {
+                            Log.i(TAG, "photo mic first nonzero PCM elapsedMs="
+                                    + (SystemClock.elapsedRealtime() - photoResumeAt));
+                            awaitingSignal = false;
+                            break;
+                        }
+                    }
+                }
                 if (current != null) {
                     byte[] frame = n == buf.length ? buf.clone() : java.util.Arrays.copyOf(buf, n);
-                    current.onPcm(frame);
+                    if (current.onPcm(frame) && awaitingQueue) {
+                        awaitingQueue = false;
+                        main.post(firstPhotoPcm);
+                    }
                 }
             }
         }, "sco-mic-record");
         recordThread.start();
         Log.i(TAG, "录音线程已启动");
-        listener.onStarted();
+        if (photoResumeAt == 0) listener.onStarted();
     }
 
     /**
-     * 暂停采集但保留通话音频模式与 SCO（供拍照/短暂静音后快速恢复）。
+     * 普通暂停保留通话音频模式与 SCO。拍照需单独释放 SCO。
      * 恢复时再次调用 start。
      */
     public void pause() {
@@ -269,11 +422,24 @@ public final class ScoMicAudioSource {
             focusInterrupted = false;
         }
         abandonAudioFocus();
+        finishPlaybackOnly();
         Log.i(TAG, "pause() 已停采集（保留 SCO）");
+    }
+
+    private void finishPlaybackOnly() {
+        Runnable ready = pendingPhotoMic;
+        if (ready == null) return;
+        pendingPhotoMic = null;
+        int ticket = photoRouteTicket;
+        main.post(() -> {
+            if (ticket == photoRouteTicket) ready.run();
+        });
     }
 
     /** 彻底停止：停采集 + 关 SCO + 恢复音频模式。 */
     public void stop() {
+        ++photoRouteTicket;
+        pendingPhotoMic = null;
         stopRecordingOnly();
         activeListener = null;
         synchronized (lock) {
@@ -283,8 +449,7 @@ public final class ScoMicAudioSource {
         AudioManager am = audioManager;
         if (am != null) {
             try {
-                am.setBluetoothScoOn(false);
-                am.stopBluetoothSco();
+                releaseSco();
             } catch (RuntimeException e) {
                 Log.w(TAG, "关闭 SCO 失败", e);
             }

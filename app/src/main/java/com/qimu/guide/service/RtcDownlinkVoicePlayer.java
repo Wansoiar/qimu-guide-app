@@ -40,6 +40,8 @@ public final class RtcDownlinkVoicePlayer {
     private final RTCEngine engine;
 
     private volatile boolean running;
+    private volatile boolean photoMuted;
+    private final PhotoReplyGate photoReply = new PhotoReplyGate();
     private Thread pullThread;
     private AudioTrack audioTrack;
 
@@ -111,6 +113,7 @@ public final class RtcDownlinkVoicePlayer {
     /** 停播：停线程 + 释放 AudioTrack。可重复调用。 */
     public synchronized void stop() {
         running = false;
+        photoReply.arm(null);
         Thread t = pullThread;
         pullThread = null;
         if (t != null) {
@@ -140,6 +143,33 @@ public final class RtcDownlinkVoicePlayer {
         }
     }
 
+    /** Drain remote frames while SCO is being switched, without playing via the phone. */
+    public synchronized void setPhotoMuted(boolean muted) {
+        photoReply.arm(null);
+        if (photoMuted == muted) return;
+        photoMuted = muted;
+        AudioTrack track = audioTrack;
+        if (track == null) return;
+        try {
+            if (muted) {
+                track.setVolume(0f);
+                track.pause();
+                track.flush();
+            } else {
+                track.flush();
+                track.play();
+                track.setVolume(1f);
+            }
+        } catch (RuntimeException e) {
+            Log.w(TAG, "拍照切换下行音频失败", e);
+        }
+    }
+
+    synchronized void playPhotoReply(Runnable onFirstAudio) {
+        setPhotoMuted(false);
+        photoReply.arm(onFirstAudio);
+    }
+
     private void pullLoop() {
         // 复用同一个 AudioFrame + buffer，SDK 每次把 10ms 混音 PCM 填进 buffer。
         byte[] buffer = new byte[FRAME_BYTES];
@@ -150,10 +180,12 @@ public final class RtcDownlinkVoicePlayer {
             AudioTrack track = audioTrack;
             if (currentEngine == null || track == null) break;
             try {
+                Runnable pending = photoReply.beforePull();
                 int ret = currentEngine.pullExternalAudioFrame(frame);
-                if (ret == 0) {
+                if (ret == 0 && !photoMuted) {
                     byte[] out = frame.buffer != null ? frame.buffer : buffer;
-                    track.write(out, 0, Math.min(out.length, FRAME_BYTES));
+                    int written = track.write(out, 0, Math.min(out.length, FRAME_BYTES));
+                    if (pending != null && !photoMuted) photoReply.afterWrite(pending, out, written);
                 }
                 // ret != 0 通常是暂时没有可播数据，跳过本帧即可（不写=静默）。
             } catch (RuntimeException e) {
