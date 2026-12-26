@@ -1,4 +1,8 @@
 <?xml version="1.0" encoding="utf-8"?>
 <network-security-config>
     <base-config cleartextTrafficPermitted="false" />
+    <!-- The glasses serve original photos over HTTP on their Wi-Fi Direct gateway. -->
+    <domain-config cleartextTrafficPermitted="true">
+        <domain includeSubdomains="false">192.168.6.1</domain>
+    </domain-config>
 </network-security-config>
