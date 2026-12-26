@@ -78,8 +78,12 @@ public class RtcVoiceChatManager {
     private volatile Listener listener;
     private volatile boolean inputEnabled;
     private int pendingPcmSize;
+    // 仅记录恢复后的首帧时序，不记录音频内容。由 pcmLock 保护。
+    private long photoInputStart;
+    private boolean firstPhotoFrameQueued;
     private String selfUid;
     private String botUid;
+    private volatile long photoInterruptId = -1;
     private volatile boolean roomInterrupted;
     private ScheduledExecutorService framePump;
     // 下行外部渲染播放器：走 VOICE_CALL 通话流，替代 RTC 内部媒体流渲染（见类注释）。
@@ -181,11 +185,12 @@ public class RtcVoiceChatManager {
         roomInterrupted = true;
     }
 
-    /** Translation PCM 的唯一入口；任意长度均可，内部按 10 ms 重帧并限流。 */
-    public void pushExternalPcm(byte[] pcm) {
-        if (!inputEnabled || pcm == null || pcm.length == 0) return;
+    /** 只有至少一帧完整的 10 ms 音频进入 RTC 队列，才返回 true。 */
+    public boolean pushExternalPcm(byte[] pcm) {
+        if (!inputEnabled || pcm == null || pcm.length == 0) return false;
         synchronized (pcmLock) {
-            if (!inputEnabled) return;
+            if (!inputEnabled) return false;
+            boolean queued = false;
             int offset = 0;
             while (offset < pcm.length) {
                 int copyLength = Math.min(PCM_FRAME_BYTES - pendingPcmSize,
@@ -200,9 +205,16 @@ public class RtcVoiceChatManager {
                         pcmFrames.offer(frame);
                         Log.w(TAG, "PCM 队列已满，丢弃最旧 10 ms 音频");
                     }
+                    if (photoInputStart != 0 && !firstPhotoFrameQueued) {
+                        firstPhotoFrameQueued = true;
+                        Log.i(TAG, "photo RTC frame queued elapsedMs="
+                                + (SystemClock.elapsedRealtime() - photoInputStart));
+                    }
+                    queued = true;
                     pendingPcmSize = 0;
                 }
             }
+            return queued;
         }
     }
 
@@ -210,7 +222,48 @@ public class RtcVoiceChatManager {
     public void setInputEnabled(boolean enabled) {
         synchronized (pcmLock) {
             inputEnabled = enabled;
-            if (!enabled) clearPcmQueueLocked();
+            if (!enabled) {
+                photoInputStart = 0;
+                clearPcmQueueLocked();
+            }
+        }
+    }
+
+    void enablePhotoInput() {
+        synchronized (pcmLock) {
+            photoInputStart = SystemClock.elapsedRealtime();
+            firstPhotoFrameQueued = false;
+            inputEnabled = true;
+        }
+    }
+
+    void setPhotoPlaybackMuted(boolean muted) {
+        RtcDownlinkVoicePlayer player = downlinkPlayer;
+        if (player != null) player.setPhotoMuted(muted);
+    }
+
+    void playPhotoReply(Runnable onFirstAudio) {
+        RtcDownlinkVoicePlayer player = downlinkPlayer;
+        if (player != null) player.playPhotoReply(onFirstAudio);
+    }
+
+    static byte[] photoInterruptFrame() {
+        return buildTlv("ctrl", "{\"Command\":\"interrupt\"}");
+    }
+
+    /** A button press starts a new turn. A model-initiated tool call must stay alive. */
+    void interruptForPhoto() {
+        RTCRoom current = room;
+        if (current == null || botUid == null || botUid.isEmpty()) {
+            Log.w(TAG, "photo interrupt unavailable");
+            return;
+        }
+        try {
+            photoInterruptId = current.sendUserBinaryMessage(botUid, photoInterruptFrame(),
+                    com.ss.bytertc.engine.type.MessageConfig.RELIABLE_ORDERED);
+            Log.i(TAG, "photo interrupt queued=" + (photoInterruptId >= 0));
+        } catch (RuntimeException e) {
+            Log.w(TAG, "photo interrupt failed", e);
         }
     }
 
@@ -319,6 +372,11 @@ public class RtcVoiceChatManager {
                         AudioChannel.AUDIO_CHANNEL_MONO);
                 int result = currentEngine.pushExternalAudioFrame(frame);
                 if (result != 0) Log.w(TAG, "pushExternalAudioFrame ret=" + result);
+                else if (photoInputStart != 0) {
+                    Log.i(TAG, "photo RTC SDK accepted elapsedMs="
+                            + (SystemClock.elapsedRealtime() - photoInputStart));
+                    photoInputStart = 0;
+                }
             } catch (RuntimeException e) {
                 Log.e(TAG, "外部 PCM 注入失败", e);
             }
@@ -365,6 +423,13 @@ public class RtcVoiceChatManager {
     };
 
     private final IRTCRoomEventHandler roomHandler = new IRTCRoomEventHandler() {
+        @Override
+        public void onUserMessageSendResult(long messageId, int errorCode) {
+            if (messageId >= 0 && messageId == photoInterruptId) {
+                Log.i(TAG, "photo interrupt result=" + errorCode);
+            }
+        }
+
         @Override
         public void onRoomStateChanged(String roomId, String uid,
                                        int state, String extraInfo) {

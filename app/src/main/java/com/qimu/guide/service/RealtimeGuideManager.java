@@ -149,6 +149,14 @@ public final class RealtimeGuideManager {
     // 从导出点击开始到 Wi-Fi 传输收尾前始终拦截收音重启，
     // 覆盖 stopTranslation 后的 1 s 释放窗口。
     private boolean mediaTransferAudioHold;
+    // The listening intent stays unchanged. Only the actual recorder and uplink are suspended.
+    private static final long PHOTO_REPLY_TIMEOUT_MS = 12_000L;
+    private final PhotoAudioTurn photoTurn = new PhotoAudioTurn();
+    private boolean photoScoReleased;
+    private boolean photoScoRestoring;
+    private Runnable afterPhotoRoute;
+    private boolean photoRouteFailed;
+    private boolean resumeAfterPhotoFocus;
     private volatile boolean visionOperationInProgress;
     private volatile int visionOperationId;
     private OperationCallback activeVisionCallback;
@@ -206,6 +214,13 @@ public final class RealtimeGuideManager {
     }
 
     public String getStateMessage() {
+        switch (photoTurn.phase()) {
+            case CAPTURING: return "正在拍照，收音已暂停";
+            case RECOGNIZING: return "正在识别照片，收音已暂停";
+            case WAITING_FOR_SPEECH: return "正在等待 AI 讲解，收音已暂停";
+            case RESUMING: return "正在恢复眼镜收音…";
+            default: break;
+        }
         if (quietAudioResume) return recoveryDisplayMessage;
         if (isRecovering()) return recovery.showIssue(SystemClock.elapsedRealtime())
                 ? recovery.issueMessage() : recoveryDisplayMessage;
@@ -266,7 +281,7 @@ public final class RealtimeGuideManager {
 
     /** 在真正占用眼镜 AIRecognition 前预留整条识图链路。仅主线程调用。 */
     public boolean reserveVisionCapture(@Nullable String commandId) {
-        if (Looper.myLooper() != Looper.getMainLooper() || visionOperationInProgress
+        if (Looper.myLooper() != Looper.getMainLooper() || visionOperationInProgress || isPhotoAudioSwitching()
                 || !hasVisionSession()) {
             return false;
         }
@@ -283,6 +298,7 @@ public final class RealtimeGuideManager {
         }
 
         visionOperationId++;
+        photoRouteFailed = false;
         activeVisionCommandId = commandId;
         activeVisionRoundId = 0;
         if (commandId != null && pendingVisionRequest != null
@@ -293,6 +309,151 @@ public final class RealtimeGuideManager {
         apiClient.beginVisionCalls();
         publishVisionOperation(true, "正在调用眼镜拍照…");
         return true;
+    }
+
+    /** The tour, user listening intent and RTC room stay live during BLE transfer. */
+    public void preparePhotoAudio(Runnable ready, Runnable failed) {
+        if (!visionOperationInProgress || !hasVisionSession() || rtc == null) {
+            failed.run();
+            return;
+        }
+        int ticket = photoTurn.begin();
+        rtc.setInputEnabled(false);
+        rtc.setPhotoPlaybackMuted(true);
+        if (activeVisionCommandId == null) {
+            transcript.breakGroup();
+            rtc.interruptForPhoto();
+        }
+        publishDisplayState();
+        if (!glassesAudioSource.ownsSco()) {
+            ready.run();
+            return;
+        }
+        photoScoReleased = true;
+        glassesAudioSource.releaseForPhoto(() -> {
+            if (ticket == photoTurn.ticket() && photoScoReleased) ready.run();
+        }, () -> {
+            if (ticket == photoTurn.ticket() && photoScoReleased) failed.run();
+        });
+    }
+
+    /** Overlap SCO setup with recognition. Do not start AudioRecord or unmute playback here. */
+    public void restorePhotoAudio() {
+        if (!photoTurn.imageReceived()) return;
+        publishDisplayState();
+        if (!photoScoReleased) return;
+        photoScoReleased = false;
+        switchPhotoRoute(false);
+    }
+
+    private void switchPhotoRoute(boolean startMic) {
+        int ticket = photoTurn.ticket();
+        RtcVoiceChatManager current = rtc;
+        if (!canRestorePhotoAudio(current)) {
+            cancelVisionOperationOnMain("连接已变化，拍照已取消");
+            return;
+        }
+        photoScoRestoring = true;
+        glassesAudioSource.restoreAfterPhoto(startMic, () -> {
+            if (ticket == photoTurn.ticket() && canRestorePhotoAudio(current)
+                    && state == State.LISTENING && isListeningDesired() && hasAudioPermission()) {
+                current.enablePhotoInput();
+            }
+        }, () -> {
+            if (ticket != photoTurn.ticket()) return;
+            photoScoRestoring = false;
+            if (!canRestorePhotoAudio(current)) {
+                cancelVisionOperationOnMain("连接已变化，拍照已取消");
+                return;
+            }
+            if (glassesAudioSource.isFocusInterrupted()) {
+                current.setInputEnabled(false);
+                photoRouteFailed = true;
+                photoTurn.finish();
+            } else if (startMic) {
+                photoTurn.finish();
+                if (current.isInputEnabled()) Log.i(TAG, "photo RTC input ready");
+            }
+            finishPhotoRoute();
+        }, () -> {
+            if (ticket != photoTurn.ticket()) return;
+            photoScoRestoring = false;
+            photoRouteFailed = true;
+            photoTurn.finish();
+            if (current == rtc && currentTourAllowsRecovery()) {
+                glassesAudioSource.stop();
+                pauseAudioStart("眼镜收音未恢复，请点击继续对话");
+            }
+            finishPhotoRoute();
+        });
+    }
+
+    /** Arm just before submitting this result. Silence and earlier buffered frames do not count. */
+    private void awaitPhotoReply() {
+        int ticket = photoTurn.ticket();
+        photoTurn.waitForSpeech();
+        publishDisplayState();
+        Log.i(TAG, "photo reply armed");
+        rtc.playPhotoReply(() -> mainHandler.post(() -> {
+            if (!photoTurn.waitingForSpeech(ticket)) return;
+            Log.i(TAG, "photo reply first audible");
+            resumeAfterPhoto();
+        }));
+    }
+
+    private void resumeAfterPhoto() {
+        if (!photoTurn.active() || photoTurn.phase() == PhotoAudioTurn.Phase.RESUMING) return;
+        if (photoScoRestoring) {
+            afterPhotoRoute = this::resumeAfterPhoto;
+            return;
+        }
+        if (photoRouteFailed || !canRestorePhotoAudio(rtc)) {
+            cancelVisionOperationOnMain("连接已变化，拍照已取消");
+            return;
+        }
+        rtc.setPhotoPlaybackMuted(false);
+        if (!photoTurn.resume(state == State.LISTENING, isListeningDesired())) {
+            finishPhotoRoute();
+            return;
+        }
+        if (!hasAudioPermission()) {
+            photoTurn.finish();
+            pauseAudioStart("收音权限不可用，请点击继续对话");
+            return;
+        }
+        publishDisplayState();
+        switchPhotoRoute(true);
+    }
+
+    private boolean canRestorePhotoAudio(RtcVoiceChatManager current) {
+        return current != null && current == rtc && currentTourAllowsRecovery()
+                && hasVisionSession() && !mediaTransferAudioHold
+                && !BleService.getInstance().isMediaDownloadActive()
+                && BleService.getInstance().isConnected();
+    }
+
+    private void finishPhotoRoute() {
+        Runnable next = afterPhotoRoute;
+        afterPhotoRoute = null;
+        if (next != null) next.run();
+        if (resumeAfterPhotoFocus && !isPhotoAudioSwitching()) {
+            resumeAfterPhotoFocus = false;
+            resumeDesiredListeningIfReady();
+        }
+        publishDisplayState();
+        deliverPendingVisionRequest();
+    }
+
+    private void invalidatePhotoRoute() {
+        photoTurn.finish();
+        resumeAfterPhotoFocus = false;
+        photoScoReleased = false;
+        photoScoRestoring = false;
+        afterPhotoRoute = null;
+    }
+
+    public boolean isPhotoAudioSwitching() {
+        return photoTurn.active();
     }
 
     public void abandonVisionCapture(@Nullable String commandId,
@@ -310,6 +471,11 @@ public final class RealtimeGuideManager {
         if (!visionOperationInProgress || !sameCommandId(activeVisionCommandId, commandId)) {
             return;
         }
+        restorePhotoAudio();
+        if (!visionOperationInProgress) return; // 恢复前连接失效，任务已被取消。
+        afterPhotoRoute = null;
+        resumeAfterPhoto();
+        if (!visionOperationInProgress) return;
         OperationCallback callback = activeVisionCallback;
         activeVisionCallback = null;
         visionOperationId++;
@@ -472,6 +638,7 @@ public final class RealtimeGuideManager {
     }
 
     private void startGuidanceOnMain() {
+        if (isPhotoAudioSwitching()) return;
         if (!currentTourAllowsRecovery() || state == State.ERROR) return;
         if (mediaTransferAudioHold || BleService.getInstance().isMediaDownloadActive()) {
             pauseAudioStart("照片导出中，完成后可继续对话");
@@ -543,6 +710,7 @@ public final class RealtimeGuideManager {
                     // 避免 SDK 把内部播放 track 音量掐到 ~0.0075（近静音）。
                     // 必须在此处（SCO 起来后）调，进房时调会被系统路由覆盖。
                     joinedRtc.routeToBluetooth();
+                    joinedRtc.setPhotoPlaybackMuted(false);
                     setGlassesVolumeMax();
                     quietAudioResume = false;
                     recovery.setIntent(RtcRecoveryController.Intent.LISTENING);
@@ -552,12 +720,11 @@ public final class RealtimeGuideManager {
             }
 
             @Override
-            public void onPcm(byte[] pcm) {
+            public boolean onPcm(byte[] pcm) {
                 RtcVoiceChatManager activeRtc = rtc;
-                if (startGeneration == generation && startAttempt == audioStartAttempt
-                        && state == State.LISTENING && activeRtc != null) {
-                    activeRtc.pushExternalPcm(pcm);
-                }
+                return startGeneration == generation && startAttempt == audioStartAttempt
+                        && state == State.LISTENING && activeRtc == currentRtc
+                        && activeRtc.pushExternalPcm(pcm);
             }
 
             @Override
@@ -579,7 +746,8 @@ public final class RealtimeGuideManager {
                     if (startGeneration != generation || startAttempt != audioStartAttempt
                             || !isListeningDesired() || state != State.PAUSED
                             || !currentTourAllowsRecovery()) return;
-                    startGuidanceOnMain();
+                    if (isPhotoAudioSwitching()) resumeAfterPhotoFocus = true;
+                    else startGuidanceOnMain();
                 });
             }
 
@@ -591,6 +759,10 @@ public final class RealtimeGuideManager {
                     if (joinedRtc != null) joinedRtc.setInputEnabled(false);
                     quietAudioResume = false;
                     glassesAudioSource.stop();
+                    if (isPhotoAudioSwitching()) {
+                        invalidatePhotoRoute();
+                        cancelVisionOperationOnMain("音频被占用，拍照已取消");
+                    }
                     if (errorCode == -15) {
                         // 长期焦点占用需要用户明确继续，不能自动抢回麦克风。
                         pauseAudioStart(message + "，结束后点击继续对话");
@@ -650,6 +822,10 @@ public final class RealtimeGuideManager {
             audioAutoRetryCount = 0;
             boolean audioTaskMayBeActive = state == State.LISTENING
                     || state == State.AUDIO_LINK_STARTING || state == State.PAUSED || recovery.isRecovering();
+            if (isPhotoAudioSwitching()) {
+                invalidatePhotoRoute();
+                cancelVisionOperationOnMain("照片导出中，拍照已取消");
+            }
             mediaTransferAudioHold = true;
             quietAudioResume = false;
             setPausedRecoveryIntent("已暂停收音 · 正在导出眼镜照片");
@@ -743,6 +919,11 @@ public final class RealtimeGuideManager {
     }
 
     private void pauseForGlassesDisconnect(String message) {
+        if (isPhotoAudioSwitching()) {
+            invalidatePhotoRoute();
+            glassesAudioSource.stop();
+            cancelVisionOperationOnMain("眼镜已断开，拍照已取消");
+        }
         if (state != State.LISTENING && state != State.AUDIO_LINK_STARTING
                 && !isListeningDesired()) return;
         audioStartAttempt++;
@@ -935,6 +1116,9 @@ public final class RealtimeGuideManager {
         GuideApiClient.RtcSessionInfo currentSession = rtcSession;
         if (currentSession == null || (state != State.READY && state != State.PAUSED
                 && state != State.LISTENING)) {
+            if (isVisionCaptureReserved(commandId)) {
+                abandonVisionCaptureOnMain(commandId, false, "RTC 对话尚未就绪");
+            }
             dispatchOperation(callback, false, "RTC 对话尚未就绪");
             return;
         }
@@ -960,7 +1144,7 @@ public final class RealtimeGuideManager {
         // （本地联调时它是 App 生成的 mock UUID，后端不认，不能用于落照片回合）。
         String rtcSessionId = currentSession.sessionId;
         activeVisionCallback = callback;
-        publishVisionOperation(true, "照片正在交给 AI 讲解…");
+        publishVisionOperation(true, getStateMessage());
         ioExecutor.execute(() -> {
             GuideApiClient.UploadedImage uploaded = apiClient.uploadImage(
                     imageFile, rtcSessionId);
@@ -986,21 +1170,45 @@ public final class RealtimeGuideManager {
                             isFcCommand(commandId) ? activeVisionRoundId : 0);
             String content = VisionReplyContent.build(desc);
 
-            boolean ok;
-            if (isFcCommand(commandId)) {
-                String botUid = activeFcBotUid;
-                RtcVoiceChatManager currentRtc = rtc;
-                ok = botUid != null && currentRtc != null;
-                if (ok) {
-                    currentRtc.sendFunctionResult(botUid, toolCallIdOf(commandId), content);
-                }
-            } else {
-                ok = apiClient.injectRtcMessage(
-                        currentSession.roomId, currentSession.taskId, content);
-            }
-            finishVisionOperation(operationId, callback, ok,
-                    ok ? "照片已交给 AI，正在讲解" : "识图结果回填失败");
+            // Recognition can beat SCO recovery. Do not play the first reply on
+            // the handset, nor deliver stale results into a replacement room.
+            mainHandler.post(() -> {
+                if (operationId != visionOperationId || operationGeneration != generation
+                        || currentSession != rtcSession || !sameCommandId(activeVisionCommandId, commandId)) return;
+                Runnable deliver = () -> {
+                    if (photoRouteFailed || !canRestorePhotoAudio(rtc)) {
+                        finishVisionOperation(operationId, callback, false, "眼镜音频未恢复，请继续对话后重试");
+                        return;
+                    }
+                    awaitPhotoReply();
+                    ioExecutor.execute(() -> {
+                        if (operationId != visionOperationId || operationGeneration != generation
+                                || currentSession != rtcSession || !sameCommandId(activeVisionCommandId, commandId)) return;
+                        deliverVisionResult(currentSession, commandId, content, operationId, callback);
+                    });
+                };
+                if (photoScoRestoring) afterPhotoRoute = deliver;
+                else deliver.run();
+            });
         });
+    }
+
+    private void deliverVisionResult(GuideApiClient.RtcSessionInfo currentSession, String commandId,
+                                     String content, int operationId, OperationCallback callback) {
+        boolean ok;
+        if (isFcCommand(commandId)) {
+            String botUid = activeFcBotUid;
+            RtcVoiceChatManager currentRtc = rtc;
+            ok = botUid != null && currentRtc != null;
+            if (ok) {
+                currentRtc.sendFunctionResult(botUid, toolCallIdOf(commandId), content);
+            }
+        } else {
+            ok = apiClient.injectRtcMessage(
+                    currentSession.roomId, currentSession.taskId, content);
+        }
+        finishVisionOperation(operationId, callback, ok,
+                ok ? "照片已交给 AI，正在讲解" : "识图结果回填失败");
     }
 
     private void publishVisionOperation(boolean inProgress, String message) {
@@ -1027,6 +1235,18 @@ public final class RealtimeGuideManager {
                     pendingVisionRequest = null;
                 }
             }
+            if (!success) {
+                resumeAfterPhoto();
+                if (operationId != visionOperationId) return;
+            } else if (photoTurn.phase() == PhotoAudioTurn.Phase.WAITING_FOR_SPEECH) {
+                // A successful HTTP/FC submission is not proof of audible speech.
+                int ticket = photoTurn.ticket();
+                mainHandler.postDelayed(() -> {
+                    if (!photoTurn.waitingForSpeech(ticket)) return;
+                    Log.w(TAG, "photo reply timeout");
+                    resumeAfterPhoto();
+                }, PHOTO_REPLY_TIMEOUT_MS);
+            }
             publishVisionOperation(false, message);
             if (callback != null) callback.onComplete(success, message);
             deliverPendingVisionRequest();
@@ -1034,6 +1254,11 @@ public final class RealtimeGuideManager {
     }
 
     private void cancelVisionOperationOnMain(String message) {
+        if (isPhotoAudioSwitching()) {
+            if (rtc != null) rtc.setInputEnabled(false);
+            glassesAudioSource.stop();
+        }
+        invalidatePhotoRoute();
         OperationCallback callback = activeVisionCallback;
         String commandId = activeVisionCommandId;
         activeVisionCallback = null;
@@ -1157,7 +1382,7 @@ public final class RealtimeGuideManager {
         if (!currentTourAllowsRecovery() || state == State.IDLE || state == State.STOPPING
                 || state == State.ERROR || rtcSession == null) return;
         State priorState = getState();
-        String priorMessage = getStateMessage();
+        String priorMessage = isPhotoAudioSwitching() ? stateMessage : getStateMessage();
         boolean started = recovery.interrupt(cause, currentAudioIntent(), SystemClock.elapsedRealtime());
         if (started) {
             recoveryDisplayState = priorState == State.AUDIO_LINK_STARTING ? State.LISTENING : priorState;
@@ -1514,13 +1739,18 @@ public final class RealtimeGuideManager {
             Log.w(TAG, "FC take_photo 跳过：会话未就绪");
             return;
         }
-        if (pendingVisionRequest != null || visionOperationInProgress) {
-            Log.w(TAG, "FC take_photo 跳过：已有识图任务进行中");
+        String commandId = FC_COMMAND_PREFIX + toolCallId;
+        String botUid = currentSession.botUid != null && !currentSession.botUid.isEmpty()
+                ? currentSession.botUid : senderUid;
+        if (pendingVisionRequest != null || visionOperationInProgress || isPhotoAudioSwitching()) {
+            // 拍照前已发出的语音指令可能迟到，不能覆盖当前回合。
+            if (!commandId.equals(activeVisionCommandId) && !handledCommandIds.contains(commandId)
+                    && (pendingVisionRequest == null || !commandId.equals(pendingVisionRequest.commandId))) {
+                rtc.sendFunctionResult(botUid, toolCallId, "上一张照片还在识别，请稍后再拍。");
+            }
             return;
         }
-        activeFcBotUid = currentSession.botUid != null && !currentSession.botUid.isEmpty()
-                ? currentSession.botUid : senderUid;
-        String commandId = FC_COMMAND_PREFIX + toolCallId;
+        activeFcBotUid = botUid;
         Log.i(TAG, "FC take_photo → 触发拍照 commandId=" + commandId);
         pendingVisionRequest = new PendingVisionRequest(commandId, roundId);
         deliverPendingVisionRequest();
@@ -1536,7 +1766,7 @@ public final class RealtimeGuideManager {
 
     private void deliverPendingVisionRequest() {
         PendingVisionRequest pending = pendingVisionRequest;
-        if (pending == null || visionOperationInProgress) return;
+        if (pending == null || visionOperationInProgress || isPhotoAudioSwitching()) return;
         if (SystemClock.elapsedRealtime() - pending.createdElapsedMs > VISION_COMMAND_TTL_MS) {
             pendingVisionRequest = null;
             Log.w(TAG, "识图指令等待超时，允许服务端使用同 command_id 重试");
