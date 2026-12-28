@@ -72,6 +72,22 @@ public final class ScoMicAudioSource {
     // Each async route check belongs to this source, never to a new call or tour.
     private int photoRouteTicket;
     private boolean scoRequested;
+    private boolean trialMode;
+    private GuideLinkTrial.Trial trial;
+
+    boolean usesTrial() { return trialMode; }
+
+    private void trialInterrupted() {
+        Listener listener = activeListener;
+        RealtimeGuideManager.get().silenceTrialOnLoss();
+        stop();
+        if (listener != null) listener.onError(-15, "眼镜通话连接已中断");
+    }
+
+    private boolean routeReady() {
+        return audioManager.isBluetoothScoOn()
+                && (!trialMode || (trial != null && trial.ready()));
+    }
     private Runnable pendingPhotoMic;
     private boolean audioFocusHeld;
     private boolean focusInterrupted;
@@ -146,6 +162,24 @@ public final class ScoMicAudioSource {
         synchronized (lock) {
             focusInterrupted = false;
         }
+        if (!modeChanged && !trialMode && Build.VERSION.SDK_INT >= 31
+                && RealtimeGuideManager.get().shutterTrialSelected()) {
+            trial = GuideLinkTrial.open(appContext, this::trialInterrupted);
+            trialMode = trial != null;
+            if (!trialMode) {
+                trialInterrupted();
+                return;
+            }
+            scoRequested = true;
+        }
+        if (trialMode) {
+            if (!scoRequested) {
+                try { requestSco(); }
+                catch (RuntimeException unavailable) { trialInterrupted(); return; }
+            }
+            waitScoConnected(requestGeneration, newListener, 0L);
+            return;
+        }
         if (!requestAudioFocus()) {
             activeListener = null;
             newListener.onError(-15, "无法取得通话音频使用权");
@@ -184,7 +218,7 @@ public final class ScoMicAudioSource {
         synchronized (lock) {
             if (requestGeneration != generation) return;
         }
-        if (audioManager.isBluetoothScoOn()) {
+        if (routeReady()) {
             Log.i(TAG, "SCO 已连接 → 开始采集");
             raiseVoiceCallVolume(); // SCO 建立后再补一次，避免建立前设置被系统重置
             beginRecording(requestGeneration, listener, 0, null);
@@ -206,10 +240,16 @@ public final class ScoMicAudioSource {
     }
 
     boolean ownsSco() {
-        return audioManager != null && modeChanged && scoRequested;
+        return audioManager != null && (trialMode || modeChanged) && scoRequested;
     }
 
     private void requestSco() {
+        if (trialMode) {
+            trial = GuideLinkTrial.open(appContext, this::trialInterrupted);
+            if (trial == null) throw new IllegalStateException("导览语音连接不可用");
+            scoRequested = true;
+            return;
+        }
         audioManager.startBluetoothSco();
         scoRequested = true;
         audioManager.setBluetoothScoOn(true);
@@ -217,6 +257,12 @@ public final class ScoMicAudioSource {
 
     private void releaseSco() {
         if (!scoRequested) return;
+        if (trial != null) {
+            trial.cancel();
+            trial = null;
+            scoRequested = false;
+            return;
+        }
         audioManager.setBluetoothScoOn(false);
         audioManager.stopBluetoothSco();
         scoRequested = false;
@@ -296,7 +342,7 @@ public final class ScoMicAudioSource {
                 AudioDeviceInfo current = audioManager.getCommunicationDevice();
                 deviceSco = current != null && current.getType() == AudioDeviceInfo.TYPE_BLUETOOTH_SCO;
             }
-            readyForPhoto = photoRouteReady(enabled, scoOn, deviceSco);
+            readyForPhoto = photoRouteReady(enabled, scoOn, deviceSco) && (!enabled || routeReady());
         } catch (RuntimeException unavailable) {
             failed.run();
             return;
@@ -362,6 +408,8 @@ public final class ScoMicAudioSource {
             byte[] buf = new byte[frameBytes];
             boolean verifyPhotoRoute = photoResumeAt != 0;
             boolean awaitingSignal = verifyPhotoRoute;
+            final boolean requireGlasses = trialMode;
+            int wrongRoute = 0;
             boolean awaitingQueue = firstPhotoPcm != null;
             while (true) {
                 synchronized (lock) {
@@ -373,6 +421,19 @@ public final class ScoMicAudioSource {
                 synchronized (lock) {
                     if (requestGeneration != generation || !running) break;
                     current = listener;
+                }
+                if (requireGlasses && Build.VERSION.SDK_INT >= 31) {
+                    AudioDeviceInfo actual = created.getRoutedDevice();
+                    if (actual == null || actual.getType() != AudioDeviceInfo.TYPE_BLUETOOTH_SCO) {
+                        if (++wrongRoute > 20) {
+                            main.post(() -> {
+                                if (generation == requestGeneration) trialInterrupted();
+                            });
+                            break;
+                        }
+                        continue;
+                    }
+                    wrongRoute = 0;
                 }
                 if (verifyPhotoRoute) {
                     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
@@ -450,6 +511,7 @@ public final class ScoMicAudioSource {
         if (am != null) {
             try {
                 releaseSco();
+                trialMode = false;
             } catch (RuntimeException e) {
                 Log.w(TAG, "关闭 SCO 失败", e);
             }

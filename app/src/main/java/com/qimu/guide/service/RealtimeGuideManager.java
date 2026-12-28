@@ -2,10 +2,12 @@ package com.qimu.guide.service;
 
 import android.Manifest;
 import android.content.pm.PackageManager;
+import android.os.Build;
 import android.os.Handler;
 import android.os.Looper;
 import android.os.SystemClock;
 import android.util.Log;
+import android.view.View;
 
 import androidx.annotation.NonNull;
 import androidx.annotation.Nullable;
@@ -24,6 +26,7 @@ import com.qimu.guide.net.TourSessionManager;
 import org.json.JSONObject;
 
 import java.io.File;
+import java.lang.ref.WeakReference;
 import java.util.Collections;
 import java.util.HashSet;
 import java.util.List;
@@ -122,6 +125,33 @@ public final class RealtimeGuideManager {
     private final SubtitleTranscript transcript = new SubtitleTranscript();
     private final TourDialogueHistory dialogueHistory = new TourDialogueHistory();
     private final Set<String> handledCommandIds = new HashSet<>();
+    final ShutterTrialScope shutterTrial = new ShutterTrialScope();
+    private WeakReference<View> dialogueView = new WeakReference<>(null);
+
+    public void setDialogueView(@Nullable View view) {
+        dialogueView = new WeakReference<>(view);
+    }
+
+    boolean shutterTrialSelected() {
+        BleService service = BleService.getInstance();
+        return ShutterTrialScope.supported(Build.VERSION.SDK_INT, service.getFirmwareVersion())
+                && shutterTrial.matches(TourSessionManager.get().current(), service.getConnection());
+    }
+
+    boolean shutterTrialInView() {
+        View view = dialogueView.get();
+        return shutterTrialSelected() && view != null && view.isShown() && view.hasWindowFocus();
+    }
+
+    void silenceTrialOnLoss() {
+        if (rtc != null) {
+            rtc.setInputEnabled(false);
+            rtc.setPhotoPlaybackMuted(true);
+        }
+        shutterTrial.clear();
+        if (state == State.PAUSED) updateState(State.PAUSED, "眼镜通话已中断，请点击继续对话");
+    }
+
     private final GuideApiClient apiClient = new GuideApiClient();
     // 收音源：眼镜当标准蓝牙耳机走系统 SCO 全双工（外放时仍收音→可打断），
     // 替换旧的眼镜私有 BLE Translation 通道（已删除的 GlassesPcmAudioSource，外放时收不到音打不断）。
@@ -169,7 +199,10 @@ public final class RealtimeGuideManager {
         @Override
         public void onConnectionStateChanged(int connectionState) {
             if (connectionState != CRPBleConnectionStateListener.STATE_CONNECTED) {
-                mainHandler.post(() -> pauseForGlassesDisconnect("眼镜已断开，对话收音已暂停"));
+                mainHandler.post(() -> {
+                    if (shutterTrial.isBound()) silenceTrialOnLoss();
+                    pauseForGlassesDisconnect("眼镜已断开，对话收音已暂停");
+                });
             } else {
                 mainHandler.post(() -> {
                     deliverPendingVisionRequest();
@@ -181,7 +214,9 @@ public final class RealtimeGuideManager {
 
         @Override public void onBatteryUpdate(int level, boolean charging) { }
         @Override public void onFirmwareVersion(String version) { }
-        @Override public void onMediaFileChanged(int photoCount, int videoCount, int audioCount) { }
+        @Override public void onMediaFileChanged(int photoCount, int videoCount, int audioCount) {
+            if (shutterTrialSelected()) shutterTrial.mediaChanged(photoCount);
+        }
         @Override public void onWifiStateChange(int wifiState) { }
         @Override public void onWifiConnectionChanged(boolean connected) { }
         @Override public void onLog(String tag, String message) { }
@@ -679,6 +714,13 @@ public final class RealtimeGuideManager {
             return;
         }
 
+        // Bind when the user starts dialogue. Resuming an existing SCO route
+        // must not change the call mode or forget a photo still being saved.
+        if (!glassesAudioSource.ownsSco() && shutterTrial.bind(Build.VERSION.SDK_INT,
+                bleService.getFirmwareVersion(), tourSession, connection)) {
+            bleService.queryNewMediaFile();
+            Log.i(TAG, "SCO shutter enabled for this tour");
+        }
         int startGeneration = generation;
         int startAttempt = ++audioStartAttempt;
         recovery.setIntent(RtcRecoveryController.Intent.LISTENING);
@@ -709,7 +751,7 @@ public final class RealtimeGuideManager {
                     // SCO 已 connected（call mode 就绪）→ 通知 SDK 走蓝牙路由，
                     // 避免 SDK 把内部播放 track 音量掐到 ~0.0075（近静音）。
                     // 必须在此处（SCO 起来后）调，进房时调会被系统路由覆盖。
-                    joinedRtc.routeToBluetooth();
+                    if (!glassesAudioSource.usesTrial()) joinedRtc.routeToBluetooth();
                     joinedRtc.setPhotoPlaybackMuted(false);
                     setGlassesVolumeMax();
                     quietAudioResume = false;
@@ -1001,6 +1043,7 @@ public final class RealtimeGuideManager {
                 || (tourSessionId != null && !sessionId.equals(tourSessionId))) {
             throw new IllegalStateException("invalid tour return target");
         }
+        shutterTrial.clear();
         endingTourSessionId = sessionId;
         ++generation;
         audioStartAttempt++;
@@ -1058,6 +1101,7 @@ public final class RealtimeGuideManager {
             return;
         }
         if (state == State.IDLE && rtcSession == null && rtc == null && expectedTourSessionId == null) return;
+        shutterTrial.clear();
 
         ++generation;
         audioStartAttempt++;

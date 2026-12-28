@@ -401,7 +401,8 @@ public class DialogueFragment extends Fragment {
                 System.currentTimeMillis()));
         renderState(guideManager.getState(), "正在准备眼镜拍照…");
 
-        Log.i(TAG, "vision request: operation=" + operation);
+        Log.i(TAG, "vision request: operation=" + operation
+                + " source=" + (commandId == null ? "page" : "voice"));
         guideManager.preparePhotoAudio(
                 () -> beginVisionCapture(operation, connection),
                 () -> failVisionCapture(operation, "暂时无法释放眼镜音频，请稍后重试", false));
@@ -596,12 +597,19 @@ public class DialogueFragment extends Fragment {
     @Override
     public void onResume() {
         super.onResume();
+        guideManager.setDialogueView(getView());
         if (!waitingForAudioPermissionSettings) return;
         waitingForAudioPermissionSettings = false;
         if (ContextCompat.checkSelfPermission(requireContext(), Manifest.permission.RECORD_AUDIO)
                 == PackageManager.PERMISSION_GRANTED) {
             startGuidanceIfReady();
         }
+    }
+
+    @Override
+    public void onPause() {
+        guideManager.setDialogueView(null);
+        super.onPause();
     }
 
     @Override
