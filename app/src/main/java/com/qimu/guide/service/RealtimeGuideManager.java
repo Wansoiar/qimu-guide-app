@@ -149,7 +149,9 @@ public final class RealtimeGuideManager {
             rtc.setPhotoPlaybackMuted(true);
         }
         shutterTrial.clear();
-        if (state == State.PAUSED) updateState(State.PAUSED, "眼镜通话已中断，请点击继续对话");
+        if (state == State.PAUSED || state == State.READY) {
+            updateState(State.PAUSED, "眼镜通话已中断，请点击继续对话");
+        }
     }
 
     private final GuideApiClient apiClient = new GuideApiClient();
@@ -586,7 +588,68 @@ public final class RealtimeGuideManager {
             hasConnectedInTour = false;
         }
         registerBleListener();
-        updateState(State.RTC_CONNECTING, "正在准备齐目 AI…");
+        updateState(State.RTC_CONNECTING, "正在连接眼镜音频…");
+        BleService service = BleService.getInstance();
+        CRPBleConnection connection = service.getConnection();
+        if (!canPreparePlayback(connection)) {
+            initialRouteFailed();
+            return;
+        }
+        bindShutterRoute(service, connection);
+        long started = SystemClock.elapsedRealtime();
+        if (!glassesAudioSource.preparePlayback()) {
+            initialRouteFailed();
+            return;
+        }
+        Log.i(TAG, "tour SCO requested, mic off");
+        awaitTourPlayback(requestGeneration, session, connection, started);
+    }
+
+    private void bindShutterRoute(BleService service, CRPBleConnection connection) {
+        if (!glassesAudioSource.ownsSco() && shutterTrial.bind(Build.VERSION.SDK_INT,
+                service.getFirmwareVersion(), tourSession, connection)) {
+            service.queryNewMediaFile();
+            Log.i(TAG, "SCO shutter enabled for this tour");
+        }
+    }
+
+    private boolean canPreparePlayback(CRPBleConnection connection) {
+        BleService service = BleService.getInstance();
+        return connection != null && service.getConnection() == connection
+                && service.isConnected() && !mediaTransferAudioHold && !service.isMediaDownloadActive()
+                && service.getAudioConnectionState() == BleService.AUDIO_STATE_CONNECTED;
+    }
+
+    private void initialRouteFailed() {
+        shutterTrial.clear();
+        failRecovery("眼镜音频未就绪，请检查蓝牙通话连接后重试", false);
+    }
+
+    /** Creating the server RTC session can start the welcome message. Wait for
+     * playback first; only the foreground microphone action may start capture. */
+    private void awaitTourPlayback(int requestGeneration, TourSessionManager.TourSession session,
+                                   CRPBleConnection connection, long started) {
+        long elapsed = SystemClock.elapsedRealtime() - started;
+        TourPlaybackGate.Action action = TourPlaybackGate.next(
+                requestGeneration == generation && session == tourSession
+                        && currentTourAllowsRecovery() && state == State.RTC_CONNECTING,
+                canPreparePlayback(connection) && glassesAudioSource.ownsSco(),
+                glassesAudioSource.routeReady(), elapsed);
+        switch (action) {
+            case CANCEL: return;
+            case FAIL:
+                initialRouteFailed();
+                return;
+            case WAIT:
+                mainHandler.postDelayed(() -> awaitTourPlayback(requestGeneration, session,
+                        connection, started), 35L);
+                return;
+            case REQUEST_RTC:
+                glassesAudioSource.configurePlayback();
+                Log.i(TAG, "tour SCO ready, mic off, elapsedMs=" + elapsed);
+                updateState(State.RTC_CONNECTING, "正在准备齐目 AI…");
+                break;
+        }
 
         // 全链路只有一个 session_id（/v1/session/start 返回，见 04-Session 改造方案）：
         // 带着它调 /v1/rtc/session 进房，venue/设备由后端自取。
@@ -597,6 +660,10 @@ public final class RealtimeGuideManager {
     private void requestInitialRtcSession(int requestGeneration,
                                           TourSessionManager.TourSession requestedTour, int attempt) {
         if (requestGeneration != generation || !currentTourAllowsRecovery()) return;
+        if (!glassesAudioSource.routeReady()) {
+            initialRouteFailed();
+            return;
+        }
         final long callEpoch = apiClient.rtcCallEpoch();
         ioExecutor.execute(() -> {
             if (requestGeneration != generation) return;
@@ -641,13 +708,17 @@ public final class RealtimeGuideManager {
         if (created == null) {
             // 自动重连若连建房接口都失败，当前已没有可恢复的 RTC 链路。
             // 清除收音意图，避免 PAUSED/ERROR 状态下长期持有后台 WakeLock。
-            recovery.fail();
-            audioAutoRetryCount = 0;
-            updateState(State.ERROR, AppAuthInterceptor.consumeAuthError()
-                    ? "配置错误，请联系运维" : "齐目 AI 暂时不可用，请重试");
+            failRecovery(AppAuthInterceptor.consumeAuthError()
+                    ? "配置错误，请联系运维" : "齐目 AI 暂时不可用，请重试", false);
             return;
         }
 
+        // Route may have changed while the backend was starting the agent.
+        if (!glassesAudioSource.routeReady() || !canPreparePlayback(BleService.getInstance().getConnection())) {
+            stopServerSessionAsync(created, requestedTour.sessionId, false);
+            initialRouteFailed();
+            return;
+        }
         rtcSession = created;
         // 留存本会话的火山 room/task，供异常退出后「结束上次订单」停 RTC 用。
         TourSessionManager.get().rememberRtcIds(requestedTour.sessionId, created.roomId, created.taskId);
@@ -660,6 +731,7 @@ public final class RealtimeGuideManager {
         recoveryDisplayState = state;
         recoveryDisplayMessage = stateMessage;
         manager.start(created, createRtcListener(requestGeneration, manager));
+        if (!glassesAudioSource.usesTrial()) manager.routeToBluetooth();
         scheduleRecoveryTimers();
         scheduleTokenRenewal();
     }
@@ -714,13 +786,8 @@ public final class RealtimeGuideManager {
             return;
         }
 
-        // Bind when the user starts dialogue. Resuming an existing SCO route
-        // must not change the call mode or forget a photo still being saved.
-        if (!glassesAudioSource.ownsSco() && shutterTrial.bind(Build.VERSION.SDK_INT,
-                bleService.getFirmwareVersion(), tourSession, connection)) {
-            bleService.queryNewMediaFile();
-            Log.i(TAG, "SCO shutter enabled for this tour");
-        }
+        boolean hasPlayback = glassesAudioSource.routeReady();
+        bindShutterRoute(bleService, connection);
         int startGeneration = generation;
         int startAttempt = ++audioStartAttempt;
         recovery.setIntent(RtcRecoveryController.Intent.LISTENING);
@@ -748,12 +815,8 @@ public final class RealtimeGuideManager {
                         return;
                     }
                     joinedRtc.setInputEnabled(true);
-                    // SCO 已 connected（call mode 就绪）→ 通知 SDK 走蓝牙路由，
-                    // 避免 SDK 把内部播放 track 音量掐到 ~0.0075（近静音）。
-                    // 必须在此处（SCO 起来后）调，进房时调会被系统路由覆盖。
-                    if (!glassesAudioSource.usesTrial()) joinedRtc.routeToBluetooth();
+                    if (!hasPlayback && !glassesAudioSource.usesTrial()) joinedRtc.routeToBluetooth();
                     joinedRtc.setPhotoPlaybackMuted(false);
-                    setGlassesVolumeMax();
                     quietAudioResume = false;
                     recovery.setIntent(RtcRecoveryController.Intent.LISTENING);
                     audioAutoRetryCount = 0;
@@ -961,6 +1024,10 @@ public final class RealtimeGuideManager {
     }
 
     private void pauseForGlassesDisconnect(String message) {
+        if (!isListeningDesired() && glassesAudioSource.ownsSco()) {
+            if (rtc != null) rtc.setPhotoPlaybackMuted(true);
+            glassesAudioSource.stop();
+        }
         if (isPhotoAudioSwitching()) {
             invalidatePhotoRoute();
             glassesAudioSource.stop();

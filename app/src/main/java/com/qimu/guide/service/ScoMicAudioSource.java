@@ -72,6 +72,7 @@ public final class ScoMicAudioSource {
     // Each async route check belongs to this source, never to a new call or tour.
     private int photoRouteTicket;
     private boolean scoRequested;
+    private boolean playbackConfigured;
     private boolean trialMode;
     private GuideLinkTrial.Trial trial;
 
@@ -84,10 +85,59 @@ public final class ScoMicAudioSource {
         if (listener != null) listener.onError(-15, "眼镜通话连接已中断");
     }
 
-    private boolean routeReady() {
-        return audioManager.isBluetoothScoOn()
-                && (!trialMode || (trial != null && trial.ready()));
+    /** The SCO flag may become true before the system has left the earpiece. */
+    boolean routeReady() {
+        if (!ownsSco() || isFocusInterrupted()) return false;
+        try {
+            boolean sco = audioManager.isBluetoothScoOn();
+            boolean routed = sco;
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                AudioDeviceInfo current = audioManager.getCommunicationDevice();
+                routed = current != null && current.getType() == AudioDeviceInfo.TYPE_BLUETOOTH_SCO;
+            }
+            return photoRouteReady(true, sco, routed)
+                    && (!trialMode || (trial != null && trial.ready()));
+        } catch (RuntimeException unavailable) {
+            return false;
+        }
     }
+
+    /** Opens only the communication route. Never requests RECORD_AUDIO, creates
+     * an AudioRecord, starts its thread, or enables the RTC input. */
+    boolean preparePlayback() {
+        if (audioManager == null) return false;
+        try {
+            if (audioManager.getMode() == AudioManager.MODE_IN_CALL) return false;
+            if (!modeChanged && !trialMode && Build.VERSION.SDK_INT >= 31
+                    && RealtimeGuideManager.get().shutterTrialSelected()) {
+                trialMode = true;
+            }
+            if (trialMode) {
+                if (!scoRequested) requestSco();
+                return true;
+            }
+            if (!requestAudioFocus()) return false;
+            if (!modeChanged) {
+                savedMode = audioManager.getMode();
+                modeChanged = true;
+                audioManager.setMode(AudioManager.MODE_IN_COMMUNICATION);
+            }
+            if (!scoRequested || !audioManager.isBluetoothScoOn()) requestSco();
+            return true;
+        } catch (RuntimeException unavailable) {
+            Log.w(TAG, "眼镜通话音频准备失败", unavailable);
+            return false;
+        }
+    }
+
+    /** Initialize both gains once per connection, never on mic-only changes. */
+    void configurePlayback() {
+        if (playbackConfigured) return;
+        playbackConfigured = true;
+        raiseVoiceCallVolume();
+        RealtimeGuideManager.get().setGlassesVolumeMax();
+    }
+
     private Runnable pendingPhotoMic;
     private boolean audioFocusHeld;
     private boolean focusInterrupted;
@@ -162,39 +212,11 @@ public final class ScoMicAudioSource {
         synchronized (lock) {
             focusInterrupted = false;
         }
-        if (!modeChanged && !trialMode && Build.VERSION.SDK_INT >= 31
-                && RealtimeGuideManager.get().shutterTrialSelected()) {
-            trial = GuideLinkTrial.open(appContext, this::trialInterrupted);
-            trialMode = trial != null;
-            if (!trialMode) {
-                trialInterrupted();
-                return;
-            }
-            scoRequested = true;
-        }
-        if (trialMode) {
-            if (!scoRequested) {
-                try { requestSco(); }
-                catch (RuntimeException unavailable) { trialInterrupted(); return; }
-            }
-            waitScoConnected(requestGeneration, newListener, 0L);
-            return;
-        }
-        if (!requestAudioFocus()) {
-            activeListener = null;
+        if (!preparePlayback()) {
+            stop();
             newListener.onError(-15, "无法取得通话音频使用权");
             return;
         }
-        Log.i(TAG, "start() 进通话模式 + startBluetoothSco");
-        synchronized (lock) {
-            if (!modeChanged) {
-                savedMode = audioManager.getMode();
-                modeChanged = true;
-            }
-        }
-        audioManager.setMode(AudioManager.MODE_IN_COMMUNICATION);
-        if (!scoRequested || !audioManager.isBluetoothScoOn()) requestSco();
-        raiseVoiceCallVolume();
         waitScoConnected(requestGeneration, newListener, 0L);
     }
 
@@ -220,7 +242,7 @@ public final class ScoMicAudioSource {
         }
         if (routeReady()) {
             Log.i(TAG, "SCO 已连接 → 开始采集");
-            raiseVoiceCallVolume(); // SCO 建立后再补一次，避免建立前设置被系统重置
+            configurePlayback();
             beginRecording(requestGeneration, listener, 0, null);
             return;
         }
@@ -500,6 +522,7 @@ public final class ScoMicAudioSource {
     /** 彻底停止：停采集 + 关 SCO + 恢复音频模式。 */
     public void stop() {
         ++photoRouteTicket;
+        playbackConfigured = false;
         pendingPhotoMic = null;
         stopRecordingOnly();
         activeListener = null;

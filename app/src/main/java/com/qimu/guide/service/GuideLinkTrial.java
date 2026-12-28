@@ -116,7 +116,8 @@ public final class GuideLinkTrial extends ConnectionService {
                     && device != null && device.getType() == AudioDeviceInfo.TYPE_BLUETOOTH_SCO
                     && audio.isBluetoothScoOn() && !audio.isMicrophoneMute()
                     && ((guide.getState() == RealtimeGuideManager.State.LISTENING && guide.isListeningDesired())
-                    || (guide.getState() == RealtimeGuideManager.State.PAUSED && !guide.isListeningDesired()))
+                    || ((guide.getState() == RealtimeGuideManager.State.READY
+                    || guide.getState() == RealtimeGuideManager.State.PAUSED) && !guide.isListeningDesired()))
                     && guide.hasVisionSession()
                     && TourSessionManager.get().isActive() && !guide.isRecovering()
                     && !guide.isPhotoAudioSwitching() && !guide.isVisionOperationInProgress()
