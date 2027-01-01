@@ -111,6 +111,7 @@ public final class GuideLinkTrial extends ConnectionService {
                     && context.getSystemService(PowerManager.class).isInteractive()
                     && !context.getSystemService(KeyguardManager.class).isKeyguardLocked()
                     && audio.getMode() != AudioManager.MODE_IN_CALL
+                    && audio.getMode() != AudioManager.MODE_RINGTONE
                     && device != null && device.getType() == AudioDeviceInfo.TYPE_BLUETOOTH_SCO
                     && audio.isBluetoothScoOn() && !audio.isMicrophoneMute()
                     && ((guide.getState() == RealtimeGuideManager.State.LISTENING && guide.isListeningDesired())
@@ -136,7 +137,7 @@ public final class GuideLinkTrial extends ConnectionService {
             TelecomManager telecom = ctx.getSystemService(TelecomManager.class);
             Bundle meta = new Bundle();
             meta.putBoolean(PhoneAccount.EXTRA_LOG_SELF_MANAGED_CALLS, false);
-            telecom.registerPhoneAccount(PhoneAccount.builder(t.id, "齐目导览语音测试")
+            telecom.registerPhoneAccount(PhoneAccount.builder(t.id, "齐目导览语音")
                     .setCapabilities(PhoneAccount.CAPABILITY_SELF_MANAGED)
                     .setSupportedUriSchemes(Collections.singletonList(t.local.getScheme()))
                     .setExtras(meta).build());

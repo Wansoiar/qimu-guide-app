@@ -16,6 +16,8 @@ public final class TourSessionManager {
     private static final String KEY_SESSION_ID = "session_id";
     private static final String KEY_SESSION_ROOM_ID = "session_room_id";
     private static final String KEY_SESSION_TASK_ID = "session_task_id";
+    private static final String KEY_VISION_ONLY_SESSION = "vision_only_session";
+    private static final String KEY_RESET_SENT = "reset_sent";
     private static final String KEY_CLEANUP_WARNING = "cleanup_warning";
     private static final TourSessionManager INSTANCE = new TourSessionManager();
 
@@ -34,13 +36,16 @@ public final class TourSessionManager {
     private boolean tutorialShown;
     private int sessionRequestGeneration;
 
-    private TourSessionManager() {
+    TourSessionManager() {
     }
 
     public synchronized void initialize(Context context) {
+        initialize(context.getApplicationContext().getSharedPreferences(PREFS, Context.MODE_PRIVATE));
+    }
+
+    synchronized void initialize(SharedPreferences store) {
         if (preferences != null) return;
-        preferences = context.getApplicationContext()
-                .getSharedPreferences(PREFS, Context.MODE_PRIVATE);
+        preferences = store;
         boolean interruptedSession = preferences.getBoolean(KEY_ACTIVE_MARKER, false);
         cleanupWarning = preferences.getBoolean(KEY_CLEANUP_WARNING, false)
                 || interruptedSession;
@@ -48,6 +53,23 @@ public final class TourSessionManager {
                 .putBoolean(KEY_ACTIVE_MARKER, false)
                 .putBoolean(KEY_CLEANUP_WARNING, cleanupWarning)
                 .apply();
+    }
+
+    /** Only an interrupted pre-upgrade tour could have published photos to MediaStore. */
+    public synchronized boolean isLegacyExportTour(String id) {
+        return preferences != null && id != null && id.equals(lastSessionId())
+                && !id.equals(preferences.getString(KEY_VISION_ONLY_SESSION, null));
+    }
+
+    /** If the process died during a reset, require a human to verify the outcome. */
+    public synchronized boolean maySyncIdleReturn(String id) {
+        return preferences != null && id != null && id.equals(lastSessionId())
+                && !isLegacyExportTour(id) && !preferences.getBoolean(KEY_RESET_SENT, false);
+    }
+
+    /** Persist BEFORE issuing the destructive BLE command. Only a new tour can re-arm it. */
+    public synchronized boolean markIdleResetSent(String id) {
+        return maySyncIdleReturn(id) && preferences.edit().putBoolean(KEY_RESET_SENT, true).commit();
     }
 
     public void addListener(Listener listener) {
@@ -99,7 +121,9 @@ public final class TourSessionManager {
         if (preferences != null) {
             preferences.edit()
                     .putBoolean(KEY_ACTIVE_MARKER, true)
+                    .remove(KEY_RESET_SENT)
                     .putString(KEY_SESSION_ID, sessionId)
+                    .putString(KEY_VISION_ONLY_SESSION, sessionId)
                     .putBoolean(KEY_CLEANUP_WARNING, false)
                     .remove(KEY_SESSION_ROOM_ID)
                     .remove(KEY_SESSION_TASK_ID)
@@ -127,9 +151,11 @@ public final class TourSessionManager {
         tutorialShown = false;
         cleanupWarning = !cleanupConfirmed;
         if (preferences != null) {
+            String pending = waitForGlasses && !cleanupConfirmed ? expectedSessionId : null;
             preferences.edit()
                     .putBoolean(KEY_ACTIVE_MARKER, false)
-                    .putString(KEY_SESSION_ID, waitForGlasses && !cleanupConfirmed ? expectedSessionId : null)
+                    .putString(KEY_SESSION_ID, pending)
+                    .putString(KEY_VISION_ONLY_SESSION, pending)
                     .remove(KEY_SESSION_ROOM_ID)
                     .remove(KEY_SESSION_TASK_ID)
                     .putBoolean(KEY_CLEANUP_WARNING, cleanupWarning)
@@ -140,10 +166,13 @@ public final class TourSessionManager {
     }
 
     public synchronized void clearCleanupWarning() {
+        if (session != null) return;
         cleanupWarning = false;
         if (preferences != null) {
             preferences.edit()
                     .putBoolean(KEY_CLEANUP_WARNING, false)
+                    .remove(KEY_SESSION_ID)
+                    .remove(KEY_VISION_ONLY_SESSION)
                     .remove(KEY_SESSION_ROOM_ID)
                     .remove(KEY_SESSION_TASK_ID)
                     .apply();
@@ -185,21 +214,18 @@ public final class TourSessionManager {
     /** 结束上次遗留订单后的收尾：清除清理告警并移除遗留的 session id。 */
     public synchronized boolean forgetLastSession(@Nullable String expectedSessionId,
                                                   boolean cleanupConfirmed) {
-        if (expectedSessionId == null || expectedSessionId.trim().isEmpty()) {
-            return false;
-        }
+        if (session != null || expectedSessionId == null || expectedSessionId.trim().isEmpty()
+                || !expectedSessionId.equals(lastSessionId())) return false;
         cleanupWarning = !cleanupConfirmed;
         if (preferences != null) {
-            SharedPreferences.Editor editor = preferences.edit()
+            preferences.edit()
                     .putBoolean(KEY_ACTIVE_MARKER, false)
-                    .putBoolean(KEY_CLEANUP_WARNING, cleanupWarning);
-            String stored = preferences.getString(KEY_SESSION_ID, null);
-            if (expectedSessionId.equals(stored)) {
-                editor.remove(KEY_SESSION_ID)
-                        .remove(KEY_SESSION_ROOM_ID)
-                        .remove(KEY_SESSION_TASK_ID);
-            }
-            editor.apply();
+                    .putBoolean(KEY_CLEANUP_WARNING, cleanupWarning)
+                    .remove(KEY_SESSION_ID)
+                    .remove(KEY_VISION_ONLY_SESSION)
+                    .remove(KEY_SESSION_ROOM_ID)
+                    .remove(KEY_SESSION_TASK_ID)
+                    .apply();
         }
         notifyListeners(isActive());
         return true;

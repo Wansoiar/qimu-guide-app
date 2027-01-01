@@ -311,6 +311,21 @@ public class DeviceFragment extends Fragment {
             Toast.makeText(requireContext(), "未找到上次导览记录", Toast.LENGTH_SHORT).show();
             return;
         }
+        if (tourSessionManager.isLegacyExportTour(last)) {
+            new AlertDialog.Builder(requireContext())
+                    .setTitle("结束旧版游览？")
+                    .setMessage("结束后会重置原眼镜，并清空本机「齐目眼镜」相册。请确认照片已妥善处理。")
+                    .setNegativeButton(R.string.cancel, null)
+                    .setPositiveButton(R.string.end_last_order, (d, which) -> finishLastOrder(last))
+                    .show();
+            return;
+        }
+        finishLastOrder(last);
+    }
+
+    private void finishLastOrder(String last) {
+        if (!isAdded() || tourSessionManager.isActive() || !tourSessionManager.hasCleanupWarning()
+                || !last.equals(tourSessionManager.lastSessionId())) return;
         String roomId = tourSessionManager.lastSessionRoomId();
         String taskId = tourSessionManager.lastSessionTaskId();
         if (!TourReturnCoordinator.get().beginStaleOrderReturn(last, roomId, taskId)) {

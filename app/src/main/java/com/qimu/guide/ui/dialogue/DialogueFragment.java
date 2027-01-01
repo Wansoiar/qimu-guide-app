@@ -1,12 +1,15 @@
 package com.qimu.guide.ui.dialogue;
 
 import android.Manifest;
+import android.app.KeyguardManager;
+import android.content.Context;
 import android.content.Intent;
 import android.content.pm.PackageManager;
 import android.net.Uri;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
+import android.os.PowerManager;
 import android.os.SystemClock;
 import android.provider.Settings;
 import android.util.Log;
@@ -369,8 +372,12 @@ public class DialogueFragment extends Fragment {
 
     private boolean glassesPageVisible() {
         View view = getView();
-        return viewActive && isResumed() && isVisible() && view != null
-                && view.isShown() && view.hasWindowFocus();
+        if (!viewActive || !isResumed() || !isVisible() || view == null
+                || !view.isShown() || !view.hasWindowFocus()) return false;
+        Context context = view.getContext();
+        PowerManager power = (PowerManager) context.getSystemService(Context.POWER_SERVICE);
+        KeyguardManager lock = (KeyguardManager) context.getSystemService(Context.KEYGUARD_SERVICE);
+        return power != null && power.isInteractive() && lock != null && !lock.isKeyguardLocked();
     }
 
     private boolean canUseGlassesShutter() {
@@ -458,7 +465,7 @@ public class DialogueFragment extends Fragment {
                 public void onDialogueImageChange(File imageFile) {
                     if (imageFile == null) return;
                     Log.i(TAG, "vision image callback: operation=" + operation);
-                    postUi(() -> onVisionImage(operation, imageFile));
+                    postUi(() -> onVisionImage(operation, imageFile, trigger, connection));
                 }
 
                 @Override public void onDialogueStop(boolean isTimeout) { }
@@ -479,7 +486,8 @@ public class DialogueFragment extends Fragment {
         }
     }
 
-    private void onVisionImage(int operation, File imageFile) {
+    private void onVisionImage(int operation, File imageFile, VisionTrigger trigger,
+                               CRPBleConnection connection) {
         if (!viewActive || !visionBusy || visionImageAccepted
                 || operation != visionGeneration) return;
         // Release the BLE listener once, then restore SCO in parallel with JPEG
@@ -491,13 +499,21 @@ public class DialogueFragment extends Fragment {
                 + ", elapsedMs=" + (SystemClock.elapsedRealtime() - visionCaptureStartedAt));
         JPEG_CHECK.execute(() -> {
             boolean complete = CapturedJpeg.isComplete(imageFile);
-            mainHandler.post(() -> finishImageCheck(operation, imageFile, complete));
+            mainHandler.post(() -> finishImageCheck(operation, imageFile, complete, trigger, connection));
         });
     }
 
-    private void finishImageCheck(int operation, File imageFile, boolean complete) {
+    private void finishImageCheck(int operation, File imageFile, boolean complete,
+                                  VisionTrigger trigger, CRPBleConnection connection) {
         if (!viewActive || operation != visionGeneration || !visionBusy || !visionHardwareStageActive
                 || !guideManager.isVisionCaptureReserved(visionCommandId)) return;
+        // The user may have left the page or locked the phone during BLE transfer.
+        if (trigger == VisionTrigger.GLASSES && (!glassesPageVisible()
+                || !BleService.getInstance().isConnected()
+                || BleService.getInstance().getConnection() != connection)) {
+            failVisionCapture(operation, "对话页或眼镜连接已变化，已取消本次按键识图", false);
+            return;
+        }
         if (!complete) {
             Log.w(TAG, "vision image incomplete: operation=" + operation + ", bytes=" + imageFile.length());
             failVisionCapture(operation, "眼镜图片传输不完整，请重试", true);

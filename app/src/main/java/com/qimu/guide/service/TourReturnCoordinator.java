@@ -89,6 +89,7 @@ public final class TourReturnCoordinator {
         TourSessionManager sessions = TourSessionManager.get();
         if (Looper.myLooper() != Looper.getMainLooper() || inProgress || sessions.current() != tour
                 || TextUtils.isEmpty(glasses) || TextUtils.isEmpty(id)) return;
+        if (!sessions.maySyncIdleReturn(id)) return;
         if (tour != null ? !id.equals(tour.sessionId)
                 : !sessions.hasCleanupWarning() || !id.equals(sessions.lastSessionId())) return;
         BleService ble = BleService.getInstance();
@@ -295,6 +296,12 @@ public final class TourReturnCoordinator {
                                    BleService.ReturnTarget returnTarget,
                                    boolean serverCloseSucceeded) {
         if (!isCurrent(operation)) return;
+        if (idleReturn && returnTarget.isResetEligible()
+                && !TourSessionManager.get().markIdleResetSent(sessionId)) {
+            // A failed durable write must not allow an untracked or repeated reset.
+            cleanupLocalData(operation, sessionId, returnTarget, false, serverCloseSucceeded);
+            return;
+        }
         publishStage("正在重置眼镜，请保持连接…");
         BleService.getInstance().resetForReturn(returnTarget, (success, errorCode) ->
                 cleanupLocalData(operation, sessionId, returnTarget,
@@ -422,11 +429,20 @@ public final class TourReturnCoordinator {
         deletePrivatePath(context, context.getExternalFilesDir("audio"),
                 "音频缓存目录", result);
 
+        // The bundled AAR writes BLE AI JPEGs here, separately from Wi-Fi exports.
         try {
-            LocalPhotoRepository.deleteAllPublishedPhotos(context);
-        } catch (IOException | RuntimeException photoCleanupFailure) {
-            result.addFailure("本机导览照片未完全清理");
-            Log.e(TAG, "无法清理本机导览照片", photoCleanupFailure);
+            deletePrivatePath(context, MoyoungAiImageReceiver.photoDirectory(context.getFilesDir()),
+                    "识图照片缓存", result);
+        } catch (IOException | SecurityException invalidPath) {
+            result.addFailure("识图照片缓存目录校验失败");
+        }
+        if (!idleReturn && TourSessionManager.get().isLegacyExportTour(sessionId)) {
+            try {
+                LocalPhotoRepository.deleteAllPublishedPhotos(context);
+            } catch (IOException | RuntimeException photoCleanupFailure) {
+                result.addFailure("旧版导览照片未完全清理");
+                Log.e(TAG, "无法清理旧版导览照片", photoCleanupFailure);
+            }
         }
         try {
             if (!new GallerySelectionStore(context).clearForTourEnd()) {

@@ -58,7 +58,7 @@ public final class IdleTourSync implements TourSessionManager.Listener {
         if (pending != null) return;
         TourSessionManager.TourSession tour = sessions.current();
         String id = sessionId(tour);
-        if (id == null || id.isEmpty()) return;
+        if (id == null || id.isEmpty() || !sessions.maySyncIdleReturn(id)) return;
         if (TourReturnCoordinator.get().isInProgress()) {
             main.postDelayed(poll, INTERVAL_MS);
             return;
