@@ -44,7 +44,7 @@ public final class TourReturnCoordinator {
     private final Handler mainHandler = new Handler(Looper.getMainLooper());
     private final Set<Listener> listeners = new CopyOnWriteArraySet<>();
     private boolean inProgress;
-    /** true：本次归还来自活动游览（导出页）；false：上次订单收尾（设备页）。 */
+    /** true：本次归还来自活动游览（结束游览页）；false：上次订单收尾（设备页）。 */
     private boolean activeTourReturn;
     /** 服务端停止确认进行中；用于兜底超时区分「确认阶段」与「后续清理阶段」。 */
     private final ReturnConfirmationGate confirmationGate = new ReturnConfirmationGate();
@@ -220,7 +220,7 @@ public final class TourReturnCoordinator {
         inProgress = false;
         currentStage = "";
         String message = activeTourReturn
-                ? "尚未确认结束本次游览，照片已保留，请重试"
+                ? "暂未确认会话已关闭，眼镜尚未重置，请重试"
                 : "尚未确认结束上次订单，记录已保留，请重试";
         if (result.serverMessage != null && !TextUtils.isEmpty(result.serverMessage)) {
             message += "（" + result.serverMessage + "）";
@@ -239,7 +239,7 @@ public final class TourReturnCoordinator {
                                    BleService.ReturnTarget returnTarget,
                                    boolean serverCloseSucceeded) {
         if (!isCurrent(operation)) return;
-        publishStage("正在清理眼镜照片，请勿关闭应用…");
+        publishStage("正在重置眼镜，请保持连接…");
         BleService.getInstance().resetForReturn(returnTarget, (success, errorCode) ->
                 cleanupLocalData(operation, sessionId, returnTarget,
                         success, serverCloseSucceeded));

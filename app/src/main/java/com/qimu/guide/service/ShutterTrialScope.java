@@ -4,9 +4,11 @@ package com.qimu.guide.service;
 final class ShutterTrialScope {
     private Object tour;
     private Object connection;
-    private long sent = -1;
-    private int photoCount = -1;
-    private boolean saving;
+    private long lastAccepted = -1;
+
+    interface VisionRequest {
+        boolean start();
+    }
 
     // GuideLinkTrial uses Android 12 communication routing. Firmware reporting
     // is asynchronous and must not determine the route for an entire tour.
@@ -14,7 +16,7 @@ final class ShutterTrialScope {
         return sdk >= 31;
     }
 
-    /** Return true only when a fresh media count is needed. */
+    /** Return true only for a new tour or device binding. */
     boolean bind(int sdk, Object currentTour, Object currentConnection) {
         if (!supported(sdk) || currentTour == null || currentConnection == null) {
             clear();
@@ -35,23 +37,17 @@ final class ShutterTrialScope {
 
     void clear() {
         tour = connection = null;
-        sent = -1;
-        photoCount = -1;
-        saving = false;
+        lastAccepted = -1;
     }
 
-    void mediaChanged(int count) {
-        if (count > photoCount) saving = false;
-        photoCount = count;
-    }
-
-    // Never queue a photograph to be taken later. A new notification normally
-    // arrives in 2–3.4 s. Allow another press after 5 s if the SDK lost it.
-    boolean accept(long now) {
-        if (!isBound()) return false;
-        if (sent >= 0 && now - sent < (saving ? 5000 : 1000)) return false;
-        sent = now;
-        saving = true;
+    // AI photos return over BLE and do not require a gallery count change.
+    // The shared capture reservation, not a timer, owns the lifetime of a turn.
+    boolean requestVision(long now, boolean busy, VisionRequest request) {
+        if (!isBound() || busy || (lastAccepted >= 0 && now - lastAccepted < 1000L)) {
+            return false;
+        }
+        if (!request.start()) return false;
+        lastAccepted = now;
         return true;
     }
 }

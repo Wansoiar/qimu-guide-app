@@ -1,5 +1,6 @@
 package com.qimu.guide.ui.dialogue;
 
+import android.os.Build;
 import android.os.Bundle;
 import android.graphics.Rect;
 import android.view.Gravity;
@@ -17,7 +18,7 @@ import com.google.android.material.button.MaterialButton;
 import com.google.android.material.progressindicator.LinearProgressIndicator;
 import com.qimu.guide.R;
 
-/** Three offline tutorials shown at the start of a visitor's tour. */
+/** The physical shutter tutorial only applies to the self-managed audio route. */
 public class TourTutorialDialogFragment extends AppCompatDialogFragment {
     public static final String TAG = "tour_tutorial";
     private static final String STATE_STEP = "tutorial_step";
@@ -30,9 +31,13 @@ public class TourTutorialDialogFragment extends AppCompatDialogFragment {
                     R.string.tutorial_photo_record_description)
     };
 
+    private static final int STEP_COUNT = Build.VERSION.SDK_INT >= Build.VERSION_CODES.S
+            ? STEPS.length : STEPS.length - 1;
+
     private int currentStep;
     private TutorialAnimationView animation;
     private TextView stepTitle;
+    private TextView shutterHint;
     private LinearProgressIndicator progress;
     private MaterialButton previousButton;
     private MaterialButton nextButton;
@@ -43,7 +48,7 @@ public class TourTutorialDialogFragment extends AppCompatDialogFragment {
         setStyle(STYLE_NO_TITLE, R.style.Theme_Qimu_Tutorial);
         setCancelable(false);
         if (savedInstanceState != null) {
-            currentStep = Math.max(0, Math.min(STEPS.length - 1,
+            currentStep = Math.max(0, Math.min(STEP_COUNT - 1,
                     savedInstanceState.getInt(STATE_STEP, 0)));
         }
     }
@@ -60,6 +65,7 @@ public class TourTutorialDialogFragment extends AppCompatDialogFragment {
         super.onViewCreated(view, savedInstanceState);
         animation = view.findViewById(R.id.tutorial_animation);
         stepTitle = view.findViewById(R.id.tutorial_step_title);
+        shutterHint = view.findViewById(R.id.tutorial_shutter_hint);
         progress = view.findViewById(R.id.tutorial_progress);
         previousButton = view.findViewById(R.id.tutorial_previous);
         nextButton = view.findViewById(R.id.tutorial_next);
@@ -70,7 +76,7 @@ public class TourTutorialDialogFragment extends AppCompatDialogFragment {
             }
         });
         nextButton.setOnClickListener(clicked -> {
-            if (currentStep < STEPS.length - 1) {
+            if (currentStep < STEP_COUNT - 1) {
                 currentStep++;
                 renderStep();
             } else {
@@ -114,12 +120,14 @@ public class TourTutorialDialogFragment extends AppCompatDialogFragment {
     private void renderStep() {
         Step step = STEPS[currentStep];
         stepTitle.setText(getString(R.string.tutorial_step_title,
-                currentStep + 1, STEPS.length, getString(step.title)));
-        progress.setMax(STEPS.length);
+                currentStep + 1, STEP_COUNT, getString(step.title)));
+        progress.setMax(STEP_COUNT);
         progress.setProgressCompat(currentStep + 1, false);
-        animation.setContentDescription(getString(step.description));
+        boolean shutter = step.animation == R.raw.tutorial_photo_record;
+        shutterHint.setVisibility(shutter ? View.VISIBLE : View.GONE);
+        animation.setContentDescription(shutter ? null : getString(step.description));
         previousButton.setVisibility(currentStep == 0 ? View.GONE : View.VISIBLE);
-        nextButton.setText(currentStep == STEPS.length - 1
+        nextButton.setText(currentStep == STEP_COUNT - 1
                 ? R.string.dialogue_tutorial_action : R.string.tutorial_next);
 
         animation.setVideo(step.animation, step.poster);
@@ -136,6 +144,7 @@ public class TourTutorialDialogFragment extends AppCompatDialogFragment {
         if (animation != null) animation.releasePlayback();
         animation = null;
         stepTitle = null;
+        shutterHint = null;
         progress = null;
         previousButton = null;
         nextButton = null;

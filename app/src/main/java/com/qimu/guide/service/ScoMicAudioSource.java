@@ -96,7 +96,8 @@ public final class ScoMicAudioSource {
                 routed = current != null && current.getType() == AudioDeviceInfo.TYPE_BLUETOOTH_SCO;
             }
             return photoRouteReady(true, sco, routed)
-                    && (!trialMode || (trial != null && trial.ready()));
+                    && (!trialMode || (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S
+                    && trial != null && trial.ready()));
         } catch (RuntimeException unavailable) {
             return false;
         }
@@ -266,7 +267,7 @@ public final class ScoMicAudioSource {
     }
 
     private void requestSco() {
-        if (trialMode) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && trialMode) {
             trial = GuideLinkTrial.open(appContext, this::trialInterrupted);
             if (trial == null) throw new IllegalStateException("导览语音连接不可用");
             scoRequested = true;
@@ -279,7 +280,7 @@ public final class ScoMicAudioSource {
 
     private void releaseSco() {
         if (!scoRequested) return;
-        if (trial != null) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && trial != null) {
             trial.cancel();
             trial = null;
             scoRequested = false;

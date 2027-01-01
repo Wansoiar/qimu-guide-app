@@ -352,6 +352,12 @@ public class BleService {
     @Nullable
     public CRPBleDevice getBleDevice() { return bleDevice; }
 
+    public boolean canResetForReturn() {
+        return bleConnection != null
+                && connectionState == CRPBleConnectionStateListener.STATE_CONNECTED
+                && !TextUtils.isEmpty(connectedAddress);
+    }
+
     /**
      * Freezes the glasses identity and media directory for an irreversible return.
      * This method is intentionally synchronous and main-thread only so no connection
@@ -374,9 +380,7 @@ public class BleService {
 
         returnTransactionInProgress = true;
         int transaction = ++returnTransactionGeneration;
-        boolean resetEligible = bleConnection != null
-                && connectionState == CRPBleConnectionStateListener.STATE_CONNECTED
-                && !TextUtils.isEmpty(connectedAddress);
+        boolean resetEligible = canResetForReturn();
         String targetAddress = !TextUtils.isEmpty(connectedAddress)
                 ? connectedAddress
                 : preferences.getString(KEY_LAST_ADDRESS, "");

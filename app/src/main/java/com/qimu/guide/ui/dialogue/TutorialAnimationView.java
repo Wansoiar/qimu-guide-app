@@ -3,6 +3,7 @@ package com.qimu.guide.ui.dialogue;
 import android.content.Context;
 import android.content.res.AssetFileDescriptor;
 import android.graphics.Matrix;
+import android.graphics.Rect;
 import android.graphics.SurfaceTexture;
 import android.media.MediaPlayer;
 import android.util.AttributeSet;
@@ -63,10 +64,29 @@ public class TutorialAnimationView extends FrameLayout
 
     public void setVideo(int resource, int posterResource) {
         videoResource = resource;
+        clipShutterIllustration();
         poster.setImageResource(posterResource);
         poster.setVisibility(VISIBLE);
         retry.setVisibility(GONE);
         openVideo();
+    }
+
+    @Override protected void onSizeChanged(int width, int height, int oldWidth, int oldHeight) {
+        super.onSizeChanged(width, height, oldWidth, oldHeight);
+        clipShutterIllustration();
+    }
+
+    // The old 1080x1440 clip and poster have baked-in album instructions.
+    // Keep the button demonstration between the captions (y=320..1200).
+    private void clipShutterIllustration() {
+        if (videoResource != R.raw.tutorial_photo_record) {
+            setClipBounds(null);
+            return;
+        }
+        float scale = Math.min(getWidth() / 1080f, getHeight() / 1440f);
+        float top = (getHeight() - 1440 * scale) / 2;
+        setClipBounds(new Rect(0, Math.round(top + 320 * scale), getWidth(),
+                Math.round(top + 1200 * scale)));
     }
 
     public void resumePlayback() {

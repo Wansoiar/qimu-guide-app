@@ -516,7 +516,7 @@
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content"
                 android:layout_marginTop="7dp"
-                android:text="可在对话页提问，结束前请到导出页确认并保存照片。"
+                android:text="在对话页用语音或拍照提问。参观结束后，请点击「结束游览」归还眼镜。"
                 android:textColor="@color/qimu_text_secondary"
                 android:textSize="13sp" />
         </LinearLayout>

@@ -114,7 +114,7 @@ public class DeviceFragment extends Fragment {
                 @Override
                 public void onReturnStageChanged(String message) {
                     if (!isAdded()) return;
-                    // 「活动游览结束」由导出页展示进度；设备页只负责上次订单收尾。
+                    // 「活动游览结束」由结束游览页展示进度；设备页只负责上次订单收尾。
                     if (TourReturnCoordinator.get().isActiveTourReturnInProgress()) return;
                     requireActivity().runOnUiThread(() -> showLastOrderProgress(message));
                 }
@@ -365,7 +365,8 @@ public class DeviceFragment extends Fragment {
         content.addView(titleView, titleParams);
 
         TextView hint = new TextView(requireContext());
-        hint.setText(R.string.start_dialog_hint);
+        hint.setText(Build.VERSION.SDK_INT >= Build.VERSION_CODES.S
+                ? R.string.start_dialog_hint_vision : R.string.start_dialog_hint);
         hint.setTextColor(ContextCompat.getColor(requireContext(), R.color.qimu_text_secondary));
         hint.setTextSize(14);
         LinearLayout.LayoutParams hintParams = new LinearLayout.LayoutParams(

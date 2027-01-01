@@ -28,13 +28,15 @@ import com.qimu.guide.service.BleService;
 import com.qimu.guide.service.GuideForegroundService;
 import com.qimu.guide.ui.device.DeviceFragment;
 import com.qimu.guide.ui.dialogue.DialogueFragment;
-import com.qimu.guide.ui.export.ExportFragment;
+import com.qimu.guide.ui.tour.EndTourFragment;
+import com.qimu.guide.service.TourReturnCoordinator;
 
 public class MainActivity extends AppCompatActivity implements TourSessionManager.Listener {
 
     private static final String TAG_DEVICE = "tab_device";
     private static final String TAG_DIALOGUE = "tab_dialogue";
-    private static final String TAG_EXPORT = "tab_export";
+    // Keep the old tag so Android can restore an existing third tab.
+    private static final String TAG_END_TOUR = "tab_export";
     private static final int TITLE_TAP_TARGET = 5;
     private static final long TITLE_TAP_WINDOW_MS = 800L;
     private static final long OPERATOR_ENTRY_HOLD_MS = 3_000L;
@@ -113,8 +115,8 @@ public class MainActivity extends AppCompatActivity implements TourSessionManage
                 }
                 switchFragment(TAG_DIALOGUE, new DialogueFragment());
                 return true;
-            } else if (id == R.id.nav_export) {
-                switchFragment(TAG_EXPORT, new ExportFragment());
+            } else if (id == R.id.nav_end_tour && tourSessionManager.isActive()) {
+                switchFragment(TAG_END_TOUR, new EndTourFragment());
                 return true;
             }
             return false;
@@ -184,7 +186,7 @@ public class MainActivity extends AppCompatActivity implements TourSessionManage
         });
     }
 
-    /** 调试预览仅在 debug 包可用：连点标题 5 次后，对话/导出页免导览会话直接预览。 */
+    /** 调试预览仅在 debug 包可用：连点标题 5 次后，对话页免导览会话直接预览。 */
     private void unlockDebugPreview() {
         if (!BuildConfig.DEBUG) return;
         debugPreviewUnlocked = true;
@@ -300,8 +302,9 @@ public class MainActivity extends AppCompatActivity implements TourSessionManage
         boolean dialogueEnabled = tourSessionManager.isActive()
                 || (BuildConfig.DEBUG && debugPreviewUnlocked);
         runOnUiThread(() -> {
-            bottomNav.getMenu().findItem(R.id.nav_dialogue).setEnabled(dialogueEnabled);
-            bottomNav.getMenu().findItem(R.id.nav_export).setEnabled(true);
+            boolean ending = TourReturnCoordinator.get().isActiveTourReturnInProgress();
+            bottomNav.getMenu().findItem(R.id.nav_dialogue).setEnabled(dialogueEnabled && !ending);
+            bottomNav.getMenu().findItem(R.id.nav_end_tour).setEnabled(tourSessionManager.isActive() && !ending);
             tvHeaderStatus.setText(connected
                     ? R.string.brand_status_online
                     : R.string.brand_status_offline);
@@ -344,7 +347,7 @@ public class MainActivity extends AppCompatActivity implements TourSessionManage
         for (Fragment fragment : getSupportFragmentManager().getFragments()) {
             if (!fragment.isAdded()) continue;
             String tag = fragment.getTag();
-            if (!active && (TAG_DIALOGUE.equals(tag) || TAG_EXPORT.equals(tag))) {
+            if (!active && (TAG_DIALOGUE.equals(tag) || TAG_END_TOUR.equals(tag))) {
                 transaction.remove(fragment);
             } else {
                 transaction.hide(fragment);
@@ -358,7 +361,7 @@ public class MainActivity extends AppCompatActivity implements TourSessionManage
         }
         transaction.commit();
         bottomNav.getMenu().findItem(R.id.nav_device).setEnabled(true);
-        bottomNav.getMenu().findItem(R.id.nav_export).setEnabled(true);
+        bottomNav.getMenu().findItem(R.id.nav_end_tour).setEnabled(active);
         bottomNav.getMenu().findItem(targetItemId).setChecked(true);
     }
 

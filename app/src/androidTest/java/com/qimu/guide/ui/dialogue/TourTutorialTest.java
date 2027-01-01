@@ -18,6 +18,7 @@ import android.os.SystemClock;
 import androidx.fragment.app.testing.FragmentScenario;
 import androidx.test.espresso.matcher.ViewMatchers.Visibility;
 import androidx.test.ext.junit.runners.AndroidJUnit4;
+import androidx.test.filters.SdkSuppress;
 import androidx.test.platform.app.InstrumentationRegistry;
 
 import com.qimu.guide.R;
@@ -44,6 +45,7 @@ public class TourTutorialTest {
     }
 
     @Test
+    @SdkSuppress(minSdkVersion = 31)
     public void modalPreviewDoesNotCreateTour() throws Exception {
         assertFalse(TourSessionManager.get().isActive());
         scenario = FragmentScenario.launchInContainer(DialogueFragment.class, null,
@@ -61,7 +63,8 @@ public class TourTutorialTest {
         SystemClock.sleep(2100);
         capture("02-photo-question");
         onView(withId(R.id.tutorial_next)).perform(click());
-        assertStep("3 / 3 · 拍照记录", "开始参观");
+        assertStep("3 / 3 · 按键拍照提问", "开始参观");
+        onView(withId(R.id.tutorial_shutter_hint)).check(matches(isDisplayed()));
         assertAnimationPlays();
         SystemClock.sleep(4400);
         capture("03-photo-record");
@@ -71,6 +74,7 @@ public class TourTutorialTest {
     }
 
     @Test
+    @SdkSuppress(minSdkVersion = 31)
     public void tourEntryPlaysThreeStepsRestoresProgressAndShowsOncePerTour() throws Exception {
         TourSessionManager sessions = TourSessionManager.get();
         assertFalse(sessions.isActive());
@@ -99,7 +103,8 @@ public class TourTutorialTest {
         onView(withId(R.id.tutorial_next)).perform(click());
         onView(withId(R.id.tutorial_next)).perform(click());
 
-        assertStep("3 / 3 · 拍照记录", "开始参观");
+        assertStep("3 / 3 · 按键拍照提问", "开始参观");
+        onView(withId(R.id.tutorial_shutter_hint)).check(matches(isDisplayed()));
         assertAnimationPlays();
         capture("03-photo-record");
         onView(withId(R.id.tutorial_previous)).perform(click());
@@ -120,6 +125,18 @@ public class TourTutorialTest {
         scenario = FragmentScenario.launchInContainer(DialogueFragment.class, null,
                 R.style.AppTheme);
         assertStep("1 / 3 · AI 对话", "下一步");
+    }
+
+    @Test
+    @SdkSuppress(maxSdkVersion = 30)
+    public void olderAndroidStopsAfterThePageAndVoiceTutorial() {
+        beginTour();
+        scenario = FragmentScenario.launchInContainer(DialogueFragment.class, null, R.style.AppTheme);
+        assertStep("1 / 2 · AI 对话", "下一步");
+        onView(withId(R.id.tutorial_next)).perform(click());
+        assertStep("2 / 2 · 拍照提问", "开始参观");
+        onView(withId(R.id.tutorial_shutter_hint))
+                .check(matches(withEffectiveVisibility(Visibility.GONE)));
     }
 
     private void beginTour() {

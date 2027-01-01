@@ -72,6 +72,9 @@ public final class RealtimeGuideManager {
         default boolean onVisionCaptureRequested(String commandId) {
             return false;
         }
+        default boolean onGlassesShutter(@NonNull View foreground) {
+            return false;
+        }
         default void onVisionOperationChanged(boolean inProgress, String message) { }
     }
 
@@ -125,7 +128,7 @@ public final class RealtimeGuideManager {
     private final SubtitleTranscript transcript = new SubtitleTranscript();
     private final TourDialogueHistory dialogueHistory = new TourDialogueHistory();
     private final Set<String> handledCommandIds = new HashSet<>();
-    final ShutterTrialScope shutterTrial = new ShutterTrialScope();
+    private final ShutterTrialScope shutterTrial = new ShutterTrialScope();
     private WeakReference<View> dialogueView = new WeakReference<>(null);
 
     public void setDialogueView(@Nullable View view) {
@@ -141,6 +144,21 @@ public final class RealtimeGuideManager {
     boolean shutterTrialInView() {
         View view = dialogueView.get();
         return shutterTrialSelected() && view != null && view.isShown() && view.hasWindowFocus();
+    }
+
+    /** A key press is an immediate manual request. It never enters the remote command queue. */
+    boolean requestVisionFromShutter() {
+        View foreground = dialogueView.get();
+        if (Looper.myLooper() != Looper.getMainLooper() || foreground == null
+                || !shutterTrialInView() || !glassesAudioSource.ownsSco()) return false;
+        boolean busy = isPhotoAudioSwitching() || isVisionOperationInProgress()
+                || hasPendingVisionRequest() || mediaTransferAudioHold;
+        return shutterTrial.requestVision(SystemClock.elapsedRealtime(), busy, () -> {
+            for (Listener listener : listeners) {
+                if (listener.onGlassesShutter(foreground)) return true;
+            }
+            return false;
+        });
     }
 
     void silenceTrialOnLoss() {
@@ -216,9 +234,7 @@ public final class RealtimeGuideManager {
 
         @Override public void onBatteryUpdate(int level, boolean charging) { }
         @Override public void onFirmwareVersion(String version) { }
-        @Override public void onMediaFileChanged(int photoCount, int videoCount, int audioCount) {
-            if (shutterTrialSelected()) shutterTrial.mediaChanged(photoCount);
-        }
+        @Override public void onMediaFileChanged(int photoCount, int videoCount, int audioCount) { }
         @Override public void onWifiStateChange(int wifiState) { }
         @Override public void onWifiConnectionChanged(boolean connected) { }
         @Override public void onLog(String tag, String message) { }
@@ -595,7 +611,7 @@ public final class RealtimeGuideManager {
             initialRouteFailed();
             return;
         }
-        bindShutterRoute(service, connection);
+        bindShutterRoute(connection);
         long started = SystemClock.elapsedRealtime();
         if (!glassesAudioSource.preparePlayback()) {
             initialRouteFailed();
@@ -605,11 +621,10 @@ public final class RealtimeGuideManager {
         awaitTourPlayback(requestGeneration, session, connection, started);
     }
 
-    private void bindShutterRoute(BleService service, CRPBleConnection connection) {
+    private void bindShutterRoute(CRPBleConnection connection) {
         if (!glassesAudioSource.ownsSco() && shutterTrial.bind(Build.VERSION.SDK_INT,
                 tourSession, connection)) {
-            service.queryNewMediaFile();
-            Log.i(TAG, "SCO shutter enabled for this tour");
+            Log.i(TAG, "SCO vision shutter enabled for this tour");
         }
     }
 
@@ -787,7 +802,7 @@ public final class RealtimeGuideManager {
         }
 
         boolean hasPlayback = glassesAudioSource.routeReady();
-        bindShutterRoute(bleService, connection);
+        bindShutterRoute(connection);
         int startGeneration = generation;
         int startAttempt = ++audioStartAttempt;
         recovery.setIntent(RtcRecoveryController.Intent.LISTENING);
@@ -1065,7 +1080,7 @@ public final class RealtimeGuideManager {
             if (current == null || TourReturnCoordinator.get().isInProgress()) return;
             if (recovery.isRecovering()) return;
             if (requiresNewTour) {
-                updateState(State.ERROR, "导览连接已失效，请到导出页结束后重新开始");
+                updateState(State.ERROR, "导览连接已失效，请先结束游览再重新开始");
                 return;
             }
             if (rtcSession == null) {

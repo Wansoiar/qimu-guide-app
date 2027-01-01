@@ -52,7 +52,7 @@ import java.util.concurrent.Executors;
  * 智能导览对话页。
  *
  * RTC 房间属于整次游览：进入游览后常驻，页面销毁或暂停收音都不会退房。
- * App 按钮只控制眼镜 Translation PCM 是否上行；结束游览才停止 Agent 并销毁 RTC。
+ * 对话按钮控制眼镜 SCO 收音是否上行；结束游览才停止 Agent 并销毁 RTC。
  */
 public class DialogueFragment extends Fragment {
 
@@ -99,6 +99,8 @@ public class DialogueFragment extends Fragment {
 
     private String dialogueTourSessionId;
 
+    private enum VisionTrigger { PAGE, VOICE, GLASSES }
+
     private int visionGeneration;
     private boolean visionBusy;
     private boolean visionImageAccepted;
@@ -130,7 +132,13 @@ public class DialogueFragment extends Fragment {
                 @Override
                 public boolean onVisionCaptureRequested(String commandId) {
                     if (!viewActive || getActivity() == null || getView() == null) return false;
-                    return requestVisionCapture(commandId, false);
+                    return requestVisionCapture(commandId, VisionTrigger.VOICE);
+                }
+
+                @Override
+                public boolean onGlassesShutter(@NonNull View foreground) {
+                    if (foreground != getView() || !canUseGlassesShutter()) return false;
+                    return requestVisionCapture(null, VisionTrigger.GLASSES);
                 }
 
                 @Override
@@ -175,7 +183,7 @@ public class DialogueFragment extends Fragment {
         rtcControlStatusDot = view.findViewById(R.id.rtc_control_status_dot);
 
         dialogueButton.setOnClickListener(clicked -> handleDialogueButton());
-        photoButton.setOnClickListener(clicked -> requestVisionCapture(null, true));
+        photoButton.setOnClickListener(clicked -> requestVisionCapture(null, VisionTrigger.PAGE));
 
         // The manager retains the full tour history before dispatching UI callbacks.
         // Recreating this page must restore photos/status as well as subtitles.
@@ -216,7 +224,7 @@ public class DialogueFragment extends Fragment {
                 if (guideManager.requiresTourRestart()) {
                     com.google.android.material.bottomnavigation.BottomNavigationView navigation =
                             requireActivity().findViewById(R.id.bottom_navigation);
-                    if (navigation != null) navigation.setSelectedItemId(R.id.nav_export);
+                    if (navigation != null) navigation.setSelectedItemId(R.id.nav_end_tour);
                 } else {
                     guideManager.retryCurrentTour();
                 }
@@ -314,7 +322,7 @@ public class DialogueFragment extends Fragment {
                 dialogueButton.setEnabled(true);
                 break;
             case ERROR:
-                if (guideManager.requiresTourRestart()) dialogueButton.setText("前往结束导览");
+                if (guideManager.requiresTourRestart()) dialogueButton.setText("前往结束游览");
                 else dialogueButton.setText(R.string.dialogue_action_retry);
                 dialogueButton.setEnabled(true);
                 break;
@@ -359,9 +367,20 @@ public class DialogueFragment extends Fragment {
                 ? R.string.dialogue_action_photo_busy : R.string.dialogue_action_vision_busy);
     }
 
-    /** App 主动拍照：抢占眼镜硬件任务，图片返回后交给 RTC Agent 讲解（与模型 take_photo 同一链路）。 */
+    private boolean glassesPageVisible() {
+        View view = getView();
+        return viewActive && isResumed() && isVisible() && view != null
+                && view.isShown() && view.hasWindowFocus();
+    }
+
+    private boolean canUseGlassesShutter() {
+        return glassesPageVisible() && photoButton != null && photoButton.isEnabled();
+    }
+
+    /** 页面、实体键与语音共用同一预留、音频切换、拍照和识图流程。 */
     private boolean requestVisionCapture(@Nullable String commandId,
-                                         boolean showFailure) {
+                                         VisionTrigger trigger) {
+        boolean showFailure = trigger != VisionTrigger.VOICE;
         if (visionBusy || guideManager.isVisionOperationInProgress()) return false;
         if (!guideManager.hasVisionSession()) {
             if (showFailure) showToast(getString(R.string.dialogue_not_ready));
@@ -402,16 +421,22 @@ public class DialogueFragment extends Fragment {
         renderState(guideManager.getState(), "正在准备眼镜拍照…");
 
         Log.i(TAG, "vision request: operation=" + operation
-                + " source=" + (commandId == null ? "page" : "voice"));
+                + " source=" + trigger.name().toLowerCase(java.util.Locale.ROOT));
         guideManager.preparePhotoAudio(
-                () -> beginVisionCapture(operation, connection),
+                () -> beginVisionCapture(operation, connection, trigger),
                 () -> failVisionCapture(operation, "暂时无法释放眼镜音频，请稍后重试", false));
         return true;
     }
 
-    private void beginVisionCapture(int operation, CRPBleConnection connection) {
+    private void beginVisionCapture(int operation, CRPBleConnection connection, VisionTrigger trigger) {
         if (!viewActive || !visionBusy || operation != visionGeneration
                 || connection != visionConnection) {
+            return;
+        }
+        // Recheck after SCO teardown. Never use an old press on a hidden page or a new device.
+        if (trigger == VisionTrigger.GLASSES && (!glassesPageVisible()
+                || BleService.getInstance().getConnection() != connection)) {
+            cancelVisionCapture();
             return;
         }
         RealtimeGuideManager.State currentState = guideManager.getState();

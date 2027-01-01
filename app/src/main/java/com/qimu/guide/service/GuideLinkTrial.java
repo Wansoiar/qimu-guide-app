@@ -11,7 +11,6 @@ import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
 import android.os.PowerManager;
-import android.os.SystemClock;
 import android.telecom.CallAudioState;
 import android.telecom.Connection;
 import android.telecom.ConnectionRequest;
@@ -25,12 +24,11 @@ import android.util.Log;
 import androidx.annotation.RequiresApi;
 
 import com.moyoung.glasses.conn.CRPBleConnection;
-import com.moyoung.glasses.conn.protos.TakePhoto;
 import com.qimu.guide.net.TourSessionManager;
 
 import java.util.Collections;
 
-/** Local experiment only. Telecom does not identify the origin of a disconnect. */
+/** Self-managed tour audio. Telecom does not identify the origin of a disconnect. */
 @RequiresApi(31)
 public final class GuideLinkTrial extends ConnectionService {
     private static final String TAG = "GuideLinkTrial";
@@ -120,7 +118,6 @@ public final class GuideLinkTrial extends ConnectionService {
                     || guide.getState() == RealtimeGuideManager.State.PAUSED) && !guide.isListeningDesired()))
                     && guide.hasVisionSession()
                     && TourSessionManager.get().isActive() && !guide.isRecovering()
-                    && !guide.isPhotoAudioSwitching() && !guide.isVisionOperationInProgress()
                     && svc.isConnected() && svc.getConnection() == ble && !svc.isMediaDownloadActive()
                     && svc.getAudioConnectionState() == BleService.AUDIO_STATE_CONNECTED
                     && address.equalsIgnoreCase(svc.getConnectedAddress());
@@ -234,26 +231,18 @@ public final class GuideLinkTrial extends ConnectionService {
 
         @Override public void onDisconnect() {
             if (trial != owner || trial.link != this || trial.retiring != null) return;
-            long now = SystemClock.elapsedRealtime();
             if (!trial.eligible()) {
                 trial.interrupted();
                 return;
             }
-            // HFP disconnect carries no left/right key identity. Only handle this
-            // foreground guide link, never infer a press from loss of SCO.
+            // HFP does not distinguish the physical buttons. Never infer a press
+            // from a route loss. An accepted photo releases this link synchronously
+            // and the shared vision flow will create the next one after transfer.
+            if (RealtimeGuideManager.get().requestVisionFromShutter()) return;
+
+            // Telecom has already marked the handle DISCONNECTING. A busy turn
+            // must keep its audio, without replaying this press when it finishes.
             MAIN.postDelayed(() -> trial.rotate(this), 90);
-            if (!RealtimeGuideManager.get().shutterTrial.accept(now)) {
-                Log.i(TAG, "ignored while saving");
-                android.widget.Toast.makeText(trial.context, "上一张照片还在保存，请稍后再按",
-                        android.widget.Toast.LENGTH_SHORT).show();
-                return;
-            }
-            try {
-                trial.ble.takePhoto(TakePhoto.PhotoMode.ModeNormal);
-                Log.i(TAG, "trial key -> ModeNormal");
-            } catch (RuntimeException failure) {
-                Log.w(TAG, "capture failed");
-            }
         }
 
         @Override public void onHold() {
