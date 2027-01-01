@@ -134,7 +134,7 @@ public final class RealtimeGuideManager {
 
     boolean shutterTrialSelected() {
         BleService service = BleService.getInstance();
-        return ShutterTrialScope.supported(Build.VERSION.SDK_INT, service.getFirmwareVersion())
+        return ShutterTrialScope.supported(Build.VERSION.SDK_INT)
                 && shutterTrial.matches(TourSessionManager.get().current(), service.getConnection());
     }
 
@@ -607,7 +607,7 @@ public final class RealtimeGuideManager {
 
     private void bindShutterRoute(BleService service, CRPBleConnection connection) {
         if (!glassesAudioSource.ownsSco() && shutterTrial.bind(Build.VERSION.SDK_INT,
-                service.getFirmwareVersion(), tourSession, connection)) {
+                tourSession, connection)) {
             service.queryNewMediaFile();
             Log.i(TAG, "SCO shutter enabled for this tour");
         }

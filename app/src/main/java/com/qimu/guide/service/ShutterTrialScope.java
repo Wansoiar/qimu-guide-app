@@ -8,13 +8,15 @@ final class ShutterTrialScope {
     private int photoCount = -1;
     private boolean saving;
 
-    static boolean supported(int sdk, String firmware) {
-        return sdk >= 31 && "MOY-A253-0.1.5".equals(firmware);
+    // GuideLinkTrial uses Android 12 communication routing. Firmware reporting
+    // is asynchronous and must not determine the route for an entire tour.
+    static boolean supported(int sdk) {
+        return sdk >= 31;
     }
 
     /** Return true only when a fresh media count is needed. */
-    boolean bind(int sdk, String firmware, Object currentTour, Object currentConnection) {
-        if (!supported(sdk, firmware) || currentTour == null || currentConnection == null) {
+    boolean bind(int sdk, Object currentTour, Object currentConnection) {
+        if (!supported(sdk) || currentTour == null || currentConnection == null) {
             clear();
             return false;
         }
