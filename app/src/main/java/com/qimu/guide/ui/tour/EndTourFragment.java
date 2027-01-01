@@ -45,11 +45,14 @@ public class EndTourFragment extends Fragment implements TourReturnCoordinator.L
         boolean connected = ble.canResetForReturn();
         Object connection = ble.getConnection();
         String address = ble.getConnectedAddress();
+        boolean different = connected && !sessions.matchesTourGlasses(tour.sessionId, address);
         AlertDialog.Builder builder = new AlertDialog.Builder(requireContext())
-                .setTitle(connected ? R.string.end_tour_title : R.string.end_tour_offline_title)
-                .setMessage(connected ? R.string.end_tour_message : R.string.end_tour_offline_body)
+                .setTitle(different ? R.string.end_tour_other_glasses_title
+                        : connected ? R.string.end_tour_title : R.string.end_tour_offline_title)
+                .setMessage(different ? R.string.end_tour_other_glasses_body
+                        : connected ? R.string.end_tour_message : R.string.end_tour_offline_body)
                 .setNegativeButton(R.string.cancel, null)
-                .setPositiveButton(connected ? R.string.end_tour_confirm : R.string.end_tour_anyway,
+                .setPositiveButton(connected && !different ? R.string.end_tour_confirm : R.string.end_tour_anyway,
                         (d, which) -> {
                             if (sessions.current() != tour || returns.isInProgress()) return;
                             // Never act on a confirmation for a different connection or reset state.

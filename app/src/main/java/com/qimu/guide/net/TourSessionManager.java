@@ -16,6 +16,7 @@ public final class TourSessionManager {
     private static final String KEY_SESSION_ID = "session_id";
     private static final String KEY_SESSION_ROOM_ID = "session_room_id";
     private static final String KEY_SESSION_TASK_ID = "session_task_id";
+    private static final String KEY_TOUR_GLASSES = "tour_glasses";
     private static final String KEY_VISION_ONLY_SESSION = "vision_only_session";
     private static final String KEY_RESET_SENT = "reset_sent";
     private static final String KEY_CLEANUP_WARNING = "cleanup_warning";
@@ -53,6 +54,18 @@ public final class TourSessionManager {
                 .putBoolean(KEY_ACTIVE_MARKER, false)
                 .putBoolean(KEY_CLEANUP_WARNING, cleanupWarning)
                 .apply();
+    }
+
+    /** The device sent in /session/start. Never select a reset target from a later scan. */
+    @Nullable
+    public synchronized String boundGlasses(String id) {
+        if (preferences == null || id == null || !id.equals(lastSessionId())) return null;
+        return preferences.getString(KEY_TOUR_GLASSES, null);
+    }
+
+    public synchronized boolean matchesTourGlasses(String id, @Nullable String address) {
+        String expected = boundGlasses(id);
+        return expected != null && !expected.isEmpty() && expected.equalsIgnoreCase(address);
     }
 
     /** Only an interrupted pre-upgrade tour could have published photos to MediaStore. */
@@ -112,6 +125,13 @@ public final class TourSessionManager {
     public synchronized boolean beginSession(int requestGeneration,
                                              String sessionId, String phoneNumber,
                                              String venueId, String venueName) {
+        return beginSession(requestGeneration, sessionId, phoneNumber, venueId, venueName, null);
+    }
+
+    public synchronized boolean beginSession(int requestGeneration,
+                                             String sessionId, String phoneNumber,
+                                             String venueId, String venueName,
+                                             @Nullable String glassesId) {
         if (!isSessionRequestCurrent(requestGeneration)) return false;
         sessionRequestGeneration++;
         session = new TourSession(sessionId, phoneNumber, venueId, venueName,
@@ -124,6 +144,7 @@ public final class TourSessionManager {
                     .remove(KEY_RESET_SENT)
                     .putString(KEY_SESSION_ID, sessionId)
                     .putString(KEY_VISION_ONLY_SESSION, sessionId)
+                    .putString(KEY_TOUR_GLASSES, glassesId)
                     .putBoolean(KEY_CLEANUP_WARNING, false)
                     .remove(KEY_SESSION_ROOM_ID)
                     .remove(KEY_SESSION_TASK_ID)
@@ -156,6 +177,7 @@ public final class TourSessionManager {
                     .putBoolean(KEY_ACTIVE_MARKER, false)
                     .putString(KEY_SESSION_ID, pending)
                     .putString(KEY_VISION_ONLY_SESSION, pending)
+                    .putString(KEY_TOUR_GLASSES, pending == null ? null : boundGlasses(pending))
                     .remove(KEY_SESSION_ROOM_ID)
                     .remove(KEY_SESSION_TASK_ID)
                     .putBoolean(KEY_CLEANUP_WARNING, cleanupWarning)
@@ -173,6 +195,7 @@ public final class TourSessionManager {
                     .putBoolean(KEY_CLEANUP_WARNING, false)
                     .remove(KEY_SESSION_ID)
                     .remove(KEY_VISION_ONLY_SESSION)
+                    .remove(KEY_TOUR_GLASSES)
                     .remove(KEY_SESSION_ROOM_ID)
                     .remove(KEY_SESSION_TASK_ID)
                     .apply();
@@ -223,6 +246,7 @@ public final class TourSessionManager {
                     .putBoolean(KEY_CLEANUP_WARNING, cleanupWarning)
                     .remove(KEY_SESSION_ID)
                     .remove(KEY_VISION_ONLY_SESSION)
+                    .remove(KEY_TOUR_GLASSES)
                     .remove(KEY_SESSION_ROOM_ID)
                     .remove(KEY_SESSION_TASK_ID)
                     .apply();

@@ -230,6 +230,8 @@
     <string name="end_tour_body">请将眼镜放在手机旁，保持蓝牙连接。结束后将关闭 AI 对话、重置眼镜并清理本机导览数据。</string>
     <string name="end_tour_back">返回对话</string>
     <string name="end_tour_message">眼镜上的照片和其他媒体文件将随重置清除，本机的导览记录和导览照片也会清理。此操作无法撤销。</string>
+    <string name="end_tour_other_glasses_title">连接的眼镜已变更</string>
+    <string name="end_tour_other_glasses_body">请先连接本次游览绑定的眼镜。仍要结束将清理本机导览数据，当前眼镜不会被重置。需管理员确认原眼镜已清理后才能开始下一次游览。</string>
     <string name="end_tour_offline_title">眼镜已断开</string>
     <string name="end_tour_offline_body">建议先重新连接。现在结束将清理本机导览数据，但无法确认眼镜已重置。需管理员确认清理后才能开始下一次游览。</string>
     <string name="end_tour_anyway">仍要结束</string>

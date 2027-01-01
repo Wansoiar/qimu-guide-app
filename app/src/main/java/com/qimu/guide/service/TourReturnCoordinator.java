@@ -89,7 +89,7 @@ public final class TourReturnCoordinator {
         TourSessionManager sessions = TourSessionManager.get();
         if (Looper.myLooper() != Looper.getMainLooper() || inProgress || sessions.current() != tour
                 || TextUtils.isEmpty(glasses) || TextUtils.isEmpty(id)) return;
-        if (!sessions.maySyncIdleReturn(id)) return;
+        if (!sessions.maySyncIdleReturn(id) || !sessions.matchesTourGlasses(id, glasses)) return;
         if (tour != null ? !id.equals(tour.sessionId)
                 : !sessions.hasCleanupWarning() || !id.equals(sessions.lastSessionId())) return;
         BleService ble = BleService.getInstance();
@@ -125,7 +125,8 @@ public final class TourReturnCoordinator {
         TourSessionManager sessionManager = TourSessionManager.get();
         TourSessionManager.TourSession session = sessionManager.current();
         if (inProgress || session == null) return false;
-        BleService.ReturnTarget target = BleService.getInstance().beginReturnTransaction();
+        BleService.ReturnTarget target = BleService.getInstance().beginReturnTransaction(
+                sessionManager.boundGlasses(session.sessionId));
         if (target == null) return false;
 
         int operation = beginConfirmation(true, "正在确认结束本次游览…", false);
@@ -151,7 +152,8 @@ public final class TourReturnCoordinator {
         TourSessionManager sessions = TourSessionManager.get();
         if (!sessionId.equals(sessions.lastSessionId())) return false;
         BleService ble = BleService.getInstance();
-        String expected = AppContextHeaders.dialogue().get("X-Glasses-Sn");
+        String expected = sessions.isLegacyExportTour(sessionId)
+                ? AppContextHeaders.dialogue().get("X-Glasses-Sn") : sessions.boundGlasses(sessionId);
         if (ble.canResetForReturn() && !IdleTourCheck.matchesGlasses(expected, ble.getConnectedAddress())) {
             return false;
         }

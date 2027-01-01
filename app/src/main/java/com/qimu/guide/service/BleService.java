@@ -365,11 +365,6 @@ public class BleService {
      * callback can replace the target between capture and activation of the gate.
      */
     @Nullable
-    public ReturnTarget beginReturnTransaction() {
-        return beginReturnTransaction(null);
-    }
-
-    @Nullable
     ReturnTarget beginReturnTransaction(@Nullable String expectedGlasses) {
         if (Looper.myLooper() != Looper.getMainLooper()) {
             Log.e(TAG, "归还事务必须在主线程启动");
@@ -386,8 +381,8 @@ public class BleService {
 
         returnTransactionInProgress = true;
         int transaction = ++returnTransactionGeneration;
-        boolean resetEligible = canResetForReturn() && (expectedGlasses == null
-                || IdleTourCheck.matchesGlasses(expectedGlasses, connectedAddress));
+        boolean resetEligible = canResetForReturn()
+                && IdleTourCheck.matchesGlasses(expectedGlasses, connectedAddress);
         String targetAddress = !TextUtils.isEmpty(connectedAddress)
                 ? connectedAddress
                 : preferences.getString(KEY_LAST_ADDRESS, "");

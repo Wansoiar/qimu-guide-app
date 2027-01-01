@@ -569,8 +569,7 @@ public class DeviceFragment extends Fragment {
                 new TourSessionApiClient.CreateCallback() {
                     @Override
                     public void onSuccess(String sessionId) {
-                        postSessionCreated(requestGeneration, sessionId, phone,
-                                venue, null);
+                        postSessionCreated(requestGeneration, sessionId, phone, venue, glassesId);
                     }
 
                     @Override
@@ -592,7 +591,7 @@ public class DeviceFragment extends Fragment {
 
     private void postSessionCreated(int requestGeneration, String sessionId,
                                     String phone, OperatorConfigStore.Venue venue,
-                                    @Nullable String notice) {
+                                    String glassesId) {
         // 不满足本地建会话条件时不请求后端收尾：未起 RTC_task、无火山计费，后端没有
         // 对应的"作废新建会话"接口，遗留的孤儿 session 由后端 reconcile_orphan_sessions 兜底。
         if (!isAdded()) {
@@ -607,15 +606,12 @@ public class DeviceFragment extends Fragment {
                 return;
             }
             if (!tourSessionManager.beginSession(requestGeneration, sessionId, phone,
-                    venue.id, venue.name)) {
+                    venue.id, venue.name, glassesId)) {
                 GuideForegroundService.cancelPreparation();
                 return;
             }
             GuideForegroundService.startForTour();
             if (orderDialog != null) orderDialog.dismiss();
-            if (notice != null) {
-                Toast.makeText(requireContext(), notice, Toast.LENGTH_LONG).show();
-            }
         });
     }
 

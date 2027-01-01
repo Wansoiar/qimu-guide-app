@@ -56,8 +56,27 @@ public final class IdleResetReplayTest {
 
     private TourSessionManager start() {
         TourSessionManager manager = launch();
-        assertTrue(manager.beginSession(manager.beginSessionRequest(), "first", "", "v", "venue"));
+        assertTrue(manager.beginSession(manager.beginSessionRequest(), "first", "", "v", "venue", "AB:CD"));
         return manager;
+    }
+
+    @Test public void manualReturnDoesNotTrustTheGlassesConnectedWhenOpeningTheDialog() {
+        TourSessionManager active = start();
+        assertTrue(active.matchesTourGlasses("first", "ab:cd"));
+        assertFalse(active.matchesTourGlasses("first", "AB:CE"));
+        assertFalse(active.matchesTourGlasses("first", null));
+        assertFalse(active.matchesTourGlasses("another", "AB:CD"));
+        assertTrue(active.completeSession("first", true));
+        assertNull(active.boundGlasses("first"));
+    }
+
+    @Test public void onlyTheOriginalGlassesMayCompleteAnInterruptedReturn() {
+        assertTrue(start().completeSession("first", false, true));
+        TourSessionManager afterRestart = launch();
+        assertTrue(afterRestart.matchesTourGlasses("first", "AB:CD"));
+        assertFalse(afterRestart.matchesTourGlasses("first", "AB:CE"));
+        assertTrue(afterRestart.forgetLastSession("first", true));
+        assertNull(afterRestart.boundGlasses("first"));
     }
 
     @Test public void crashAfterResetDispatchCannotSendAnotherReset() {
