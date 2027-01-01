@@ -44,6 +44,7 @@ import com.moyoung.glasses.conn.protos.RunningStatus;
 import com.moyoung.glasses.conn.protos.VersionInfo;
 import com.moyoung.glasses.conn.type.CRPWifiType;
 import com.qimu.guide.QimuApplication;
+import com.qimu.guide.net.TourSessionManager;
 
 import java.io.File;
 import java.lang.reflect.Method;
@@ -365,6 +366,11 @@ public class BleService {
      */
     @Nullable
     public ReturnTarget beginReturnTransaction() {
+        return beginReturnTransaction(null);
+    }
+
+    @Nullable
+    ReturnTarget beginReturnTransaction(@Nullable String expectedGlasses) {
         if (Looper.myLooper() != Looper.getMainLooper()) {
             Log.e(TAG, "归还事务必须在主线程启动");
             return null;
@@ -380,7 +386,8 @@ public class BleService {
 
         returnTransactionInProgress = true;
         int transaction = ++returnTransactionGeneration;
-        boolean resetEligible = canResetForReturn();
+        boolean resetEligible = canResetForReturn() && (expectedGlasses == null
+                || IdleTourCheck.matchesGlasses(expectedGlasses, connectedAddress));
         String targetAddress = !TextUtils.isEmpty(connectedAddress)
                 ? connectedAddress
                 : preferences.getString(KEY_LAST_ADDRESS, "");
@@ -2366,6 +2373,9 @@ public class BleService {
             switch (newState) {
                 case CRPBleConnectionStateListener.STATE_CONNECTED:
                     onConnected();
+                    if (TourSessionManager.get().hasCleanupWarning()) {
+                        IdleTourSync.get().checkNow();
+                    }
                     break;
                 case CRPBleConnectionStateListener.STATE_DISCONNECTED:
                     onDisconnected();

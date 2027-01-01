@@ -29,6 +29,10 @@ public final class ApiConfig {
         return baseUrl() + "/v1/session/start";
     }
 
+    public static String sessionStatus() {
+        return baseUrl() + "/v1/session/status";
+    }
+
     public static String uploadImage() {
         return baseUrl() + "/v1/upload/image";
     }

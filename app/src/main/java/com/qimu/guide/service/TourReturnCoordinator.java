@@ -6,10 +6,12 @@ import android.os.Looper;
 import android.os.SystemClock;
 import android.text.TextUtils;
 import android.util.Log;
+import android.widget.Toast;
 
 import androidx.annotation.Nullable;
 
 import com.qimu.guide.QimuApplication;
+import com.qimu.guide.net.AppContextHeaders;
 import com.qimu.guide.net.GuideApiClient;
 import com.qimu.guide.net.TourSessionManager;
 import com.qimu.guide.ui.gallery.GallerySelectionStore;
@@ -46,6 +48,8 @@ public final class TourReturnCoordinator {
     private boolean inProgress;
     /** true：本次归还来自活动游览（结束游览页）；false：上次订单收尾（设备页）。 */
     private boolean activeTourReturn;
+    private boolean idleReturn;
+    private boolean waitForGlasses;
     /** 服务端停止确认进行中；用于兜底超时区分「确认阶段」与「后续清理阶段」。 */
     private final ReturnConfirmationGate confirmationGate = new ReturnConfirmationGate();
     private GuideApiClient pendingStopClient;
@@ -78,6 +82,40 @@ public final class TourReturnCoordinator {
         return inProgress && activeTourReturn;
     }
 
+    public boolean isIdleReturn() { return idleReturn; }
+
+    /** Called only after the status endpoint confirmed the matching idle task stopped. */
+    void beginIdleReturn(String id, @Nullable TourSessionManager.TourSession tour, String glasses) {
+        TourSessionManager sessions = TourSessionManager.get();
+        if (Looper.myLooper() != Looper.getMainLooper() || inProgress || sessions.current() != tour
+                || TextUtils.isEmpty(glasses) || TextUtils.isEmpty(id)) return;
+        if (tour != null ? !id.equals(tour.sessionId)
+                : !sessions.hasCleanupWarning() || !id.equals(sessions.lastSessionId())) return;
+        BleService ble = BleService.getInstance();
+        boolean sameDevice = ble.canResetForReturn()
+                && IdleTourCheck.matchesGlasses(glasses, ble.getConnectedAddress());
+        if (tour == null && !sameDevice) return;
+        BleService.ReturnTarget target = ble.beginReturnTransaction(glasses);
+        if (target == null) return;
+
+        int operation = beginConfirmation(tour != null, "长时间未互动，游览已自动结束，正在归还眼镜…", true);
+        waitForGlasses = !sameDevice;
+        sessions.invalidatePendingSessionRequests();
+        GuideApiClient.RtcStopRequest request;
+        try {
+            RealtimeGuideManager guide = RealtimeGuideManager.get();
+            request = tour != null ? guide.prepareServerStopForTour(tour)
+                    : guide.prepareServerStopForStaleOrder(
+                            sessions.lastSessionRoomId(), sessions.lastSessionTaskId(), id);
+        } catch (RuntimeException failure) {
+            Log.e(TAG, "Unable to prepare idle return", failure);
+            failPreparation(operation, id, target);
+            return;
+        }
+        // No second /stop here. A user stop would overwrite the idle stop reason.
+        completeConfirmedReturn(operation, request, target);
+    }
+
     public boolean beginReturn() {
         if (Looper.myLooper() != Looper.getMainLooper()) {
             Log.e(TAG, "Return must start on the main thread");
@@ -89,7 +127,7 @@ public final class TourReturnCoordinator {
         BleService.ReturnTarget target = BleService.getInstance().beginReturnTransaction();
         if (target == null) return false;
 
-        int operation = beginConfirmation(true, "正在确认结束本次游览…");
+        int operation = beginConfirmation(true, "正在确认结束本次游览…", false);
         sessionManager.invalidatePendingSessionRequests();
         try {
             GuideApiClient.RtcStopRequest request =
@@ -109,10 +147,17 @@ public final class TourReturnCoordinator {
         if (Looper.myLooper() != Looper.getMainLooper()
                 || TourSessionManager.get().current() != null || inProgress
                 || sessionId == null || sessionId.trim().isEmpty()) return false;
-        BleService.ReturnTarget target = BleService.getInstance().beginReturnTransaction();
+        TourSessionManager sessions = TourSessionManager.get();
+        if (!sessionId.equals(sessions.lastSessionId())) return false;
+        BleService ble = BleService.getInstance();
+        String expected = AppContextHeaders.dialogue().get("X-Glasses-Sn");
+        if (ble.canResetForReturn() && !IdleTourCheck.matchesGlasses(expected, ble.getConnectedAddress())) {
+            return false;
+        }
+        BleService.ReturnTarget target = ble.beginReturnTransaction(expected);
         if (target == null) return false;
 
-        int operation = beginConfirmation(false, "正在确认结束上次游览…");
+        int operation = beginConfirmation(false, "正在确认结束上次游览…", false);
         TourSessionManager.get().invalidatePendingSessionRequests();
         try {
             GuideApiClient.RtcStopRequest request = RealtimeGuideManager.get()
@@ -125,17 +170,22 @@ public final class TourReturnCoordinator {
         return true;
     }
 
-    private int beginConfirmation(boolean activeTour, String message) {
+    private int beginConfirmation(boolean activeTour, String message, boolean idle) {
+        idleReturn = idle;
+        waitForGlasses = false;
         inProgress = true;
         activeTourReturn = activeTour;
         int operation = ++generation;
-        confirmationGate.begin(operation, SystemClock.elapsedRealtime(), SERVER_STOP_CONFIRM_TIMEOUT_MS);
+        if (!idle) {
+            confirmationGate.begin(operation, SystemClock.elapsedRealtime(), SERVER_STOP_CONFIRM_TIMEOUT_MS);
+        }
         publishStage(message);
         return operation;
     }
 
     private void failPreparation(int operation, String sessionId, BleService.ReturnTarget target) {
-        if (!isCurrent(operation) || confirmationGate.resolve(operation, false,
+        if (!isCurrent(operation)) return;
+        if (!idleReturn && confirmationGate.resolve(operation, false,
                 SystemClock.elapsedRealtime()) == ReturnConfirmationGate.Resolution.IGNORED) return;
         if (pendingStopClient != null) pendingStopClient.cancelAll();
         pendingStopClient = null;
@@ -210,6 +260,12 @@ public final class TourReturnCoordinator {
             failReturn(request.sessionId, target, result);
             return;
         }
+        completeConfirmedReturn(operation, request, target);
+    }
+
+    private void completeConfirmedReturn(int operation, GuideApiClient.RtcStopRequest request,
+                                         BleService.ReturnTarget target) {
+        if (!isCurrent(operation)) return;
         RealtimeGuideManager.get().completeConfirmedServerStop(request);
         startGlassesReset(operation, request.sessionId, target, true);
     }
@@ -301,7 +357,7 @@ public final class TourReturnCoordinator {
                 TourSessionManager sessionManager = TourSessionManager.get();
                 TourSessionManager.TourSession active = sessionManager.current();
                 if (active != null && sessionId.equals(active.sessionId)) {
-                    sessionManager.completeSession(sessionId, cleanupConfirmed);
+                    sessionManager.completeSession(sessionId, cleanupConfirmed, waitForGlasses);
                 } else if (active == null) {
                     sessionManager.forgetLastSession(sessionId, cleanupConfirmed);
                 } else {
@@ -319,6 +375,13 @@ public final class TourReturnCoordinator {
                 inProgress = false;
                 currentStage = "";
             }
+        }
+        if (idleReturn && activeTourReturn) {
+            String notice = !localCleanupSucceeded ? "游览已自动结束，本机清理未完成，请联系管理员"
+                    : waitForGlasses ? "游览已自动结束，请连接原眼镜完成归还"
+                    : !resetConfirmed ? "游览已自动结束，眼镜重置未确认，请联系管理员"
+                    : "长时间未互动，本次游览已自动结束";
+            Toast.makeText(QimuApplication.getAppContext(), notice, Toast.LENGTH_LONG).show();
         }
         for (Listener listener : listeners) {
             try {

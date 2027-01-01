@@ -90,12 +90,16 @@ public class EndTourFragment extends Fragment implements TourReturnCoordinator.L
     }
 
     @Override public void onReturnStageChanged(String message) {
-        if (returns.isActiveTourReturnInProgress()) render(true, message);
+        if (returns.isActiveTourReturnInProgress()) {
+            if (dialog != null) dialog.dismiss();
+            render(true, message);
+        }
     }
 
     @Override public void onReturnFinished(boolean reset, boolean closed, boolean cleaned) {
         if (!returns.isActiveTourReturn() || !isAdded()) return;
         render(false, "");
+        if (returns.isIdleReturn()) return;
         int message = !cleaned ? R.string.end_tour_cleanup_warning
                 : !reset ? R.string.end_tour_reset_warning
                 : !closed ? R.string.end_tour_stop_warning : R.string.end_tour_done;

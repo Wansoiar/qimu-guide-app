@@ -26,6 +26,7 @@ import com.qimu.guide.provisioning.OperatorSessionStore;
 import com.qimu.guide.provisioning.ProvisioningStore;
 import com.qimu.guide.service.BleService;
 import com.qimu.guide.service.GuideForegroundService;
+import com.qimu.guide.service.IdleTourSync;
 import com.qimu.guide.ui.device.DeviceFragment;
 import com.qimu.guide.ui.dialogue.DialogueFragment;
 import com.qimu.guide.ui.tour.EndTourFragment;
@@ -378,7 +379,10 @@ public class MainActivity extends AppCompatActivity implements TourSessionManage
         super.onStart();
         // A previously connected device is persisted by BleService. Reconnect
         // directly by MAC so returning users do not have to scan again.
-        if (bleService != null) bleService.autoReconnectLastDevice();
+        if (bleService != null) {
+            bleService.autoReconnectLastDevice();
+            IdleTourSync.get().checkNow();
+        }
     }
 
     @Override
@@ -388,7 +392,7 @@ public class MainActivity extends AppCompatActivity implements TourSessionManage
         if (bleService != null) bleService.removeListener(bleListener);
         if (tourSessionManager != null) tourSessionManager.removeListener(this);
         // Activity 退出、锁屏或从最近任务划掉都不等于结束导览；前台服务继续托管。
-        // 只有显式“结束本次游览”才走 TourReturnCoordinator 的完整收尾。
+        // 手动结束和服务端静默到期都由 TourReturnCoordinator 收尾。
     }
 
 }

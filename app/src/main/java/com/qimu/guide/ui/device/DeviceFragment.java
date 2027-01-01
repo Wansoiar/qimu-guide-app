@@ -257,9 +257,11 @@ public class DeviceFragment extends Fragment {
         });
 
         btnStartTour.setOnClickListener(vi -> beginStartTourFlow());
-        v.findViewById(R.id.btn_confirm_cleanup).setOnClickListener(vi ->
-                // 仅清除提示；管理员已手工处理时用此按钮放行继续开导览。
-                tourSessionManager.clearCleanupWarning());
+        v.findViewById(R.id.btn_confirm_cleanup).setOnClickListener(vi -> {
+            if (!TourReturnCoordinator.get().isInProgress() && !tourSessionManager.isActive()) {
+                tourSessionManager.clearCleanupWarning();
+            }
+        });
 
         v.findViewById(R.id.btn_end_last_order).setOnClickListener(vi ->
                 beginLastOrderReturn());
@@ -610,6 +612,11 @@ public class DeviceFragment extends Fragment {
         layoutTourActive.setVisibility(active ? View.VISIBLE : View.GONE);
         layoutCleanupWarning.setVisibility(!active && tourSessionManager.hasCleanupWarning()
                 ? View.VISIBLE : View.GONE);
+        if (!active && getView() != null) {
+            String last = tourSessionManager.lastSessionId();
+            getView().findViewById(R.id.btn_end_last_order).setVisibility(
+                    last != null && !last.isEmpty() ? View.VISIBLE : View.GONE);
+        }
         if (active) {
             // 导览进行中：卡片固定展示“导览进行中”，不再展示场馆/手机号副文案。
             return;

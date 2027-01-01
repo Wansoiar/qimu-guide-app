@@ -8,6 +8,7 @@ import com.moyoung.glasses.CRPBleClient;
 import com.moyoung.glasses.util.BleLog;
 import com.qimu.guide.net.TourSessionManager;
 import com.qimu.guide.service.GuideForegroundService;
+import com.qimu.guide.service.IdleTourSync;
 import com.qimu.guide.service.RealtimeGuideManager;
 import com.qimu.guide.service.TourReturnCoordinator;
 
@@ -33,6 +34,7 @@ public class QimuApplication extends Application {
         BleLog.isPrint = true;
         mBleClient = CRPBleClient.create(this);
         TourSessionManager.get().initialize(this);
+        TourSessionManager.get().addListener(IdleTourSync.get());
         registerExitUncaughtHandler();
     }
 

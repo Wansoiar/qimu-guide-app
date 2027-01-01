@@ -111,6 +111,12 @@ public final class TourSessionManager {
 
     public synchronized boolean completeSession(@Nullable String expectedSessionId,
                                                 boolean cleanupConfirmed) {
+        return completeSession(expectedSessionId, cleanupConfirmed, false);
+    }
+
+    /** Keep the interrupted tour ID only if no reset could be attempted on its original device. */
+    public synchronized boolean completeSession(@Nullable String expectedSessionId,
+                                                boolean cleanupConfirmed, boolean waitForGlasses) {
         TourSession current = session;
         if (current == null || expectedSessionId == null
                 || !expectedSessionId.equals(current.sessionId)) {
@@ -123,7 +129,7 @@ public final class TourSessionManager {
         if (preferences != null) {
             preferences.edit()
                     .putBoolean(KEY_ACTIVE_MARKER, false)
-                    .remove(KEY_SESSION_ID)
+                    .putString(KEY_SESSION_ID, waitForGlasses && !cleanupConfirmed ? expectedSessionId : null)
                     .remove(KEY_SESSION_ROOM_ID)
                     .remove(KEY_SESSION_TASK_ID)
                     .putBoolean(KEY_CLEANUP_WARNING, cleanupWarning)
